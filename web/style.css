@@ -1,0 +1,1361 @@
+/* File:            style.css
+ * Summary:         Dark-theme stylesheet for the PS4 Save Data Tool web UI.
+ * Description:     Provides the complete visual design for the tool including
+                    a dark colour palette, responsive layout, mode-conditional
+                    visibility, and CSS animations.
+ * Responsibilities:
+ *   - Design system: background #0e1117 (near-black), surface #161b22 (card /
+       header fill), accent #58a6ff (links, focus rings, active elements),
+       danger #f85149 (errors, invalid states), success #3fb950 (completed /
+       success states), warning #d29922 (caution notes), radius 8px (consistent
+       rounding on cards, inputs, badges), mono font JetBrains Mono -> Cascadia
+       Code -> Fira Code -> Consolas.
+ *   - Responsive strategy: mobile-first layout with a single breakpoint at 600
+       px switching the advanced-encryption grid and the game-info panel to
+       wide-screen layouts (side-by-side icon + metadata).
+ *   - Mode-conditional visibility: elements tagged with .decrypt-only or
+       .encrypt-only are hidden by default. A class on <body> (mode-decrypt /
+       mode-encrypt) selectively reveals the matching set. Result areas
+       additionally require a .visible class applied by app.js once a job
+       completes.
+ *   - Animations: @keyframes indeterminate (progress-bar shimmer while waiting
+       for a job), @keyframes pulse (status-dot heartbeat while a job runs).
+ * Notes:           None.
+ */
+
+/* ============================================================================
+   RESET & BASE
+
+   Universal box-sizing, margin/padding zero, root custom properties.
+============================================================================ */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+:root {
+  --bg: #0e1117;
+  --surface: #161b22;
+  --border: #30363d;
+  --text: #c9d1d9;
+  --text-dim: #8b949e;
+  --accent: #58a6ff;
+  --accent-hover: #79c0ff;
+  --danger: #f85149;
+  --success: #3fb950;
+  --warning: #d29922;
+  --radius: 8px;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+}
+
+html {
+  font-size: 15px;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  overflow-x: clip;
+}
+
+/* ============================================================================
+   HEADER
+
+   Full-width banner with the application name (accent-coloured kanji) and a
+   right-aligned subtitle.
+============================================================================ */
+header {
+  width: 100%;
+  padding: 1.5rem 2rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+header h1 {
+  font-size: 1.4rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+header h1 span {
+  color: var(--accent);
+}
+
+header .subtitle {
+  color: var(--text-dim);
+  font-size: 0.85rem;
+  margin-left: auto;
+}
+
+/* ============================================================================
+   MAIN CONTAINER
+
+   Centred column (max 780 px) holding all cards.
+============================================================================ */
+main {
+  width: 100%;
+  max-width: 780px;
+  padding: 2rem 1.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+/* ============================================================================
+   CARD
+
+   Surface-coloured box with a subtle border and rounded corners.
+============================================================================ */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.5rem;
+}
+
+.card h2 {
+  font-size: 1rem;
+  font-weight: 600;
+  margin-bottom: 1rem;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+/* ============================================================================
+   MODE TABS (decrypt / encrypt selector)
+
+   Pill-style toggle bar. The active tab gets the accent colour; the other
+   stays transparent until hovered. Disabled tabs are dimmed.
+============================================================================ */
+.mode-tabs {
+  display: flex;
+  gap: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.mode-tabs button {
+  flex: 1;
+  padding: 0.65rem 1rem;
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  font-size: 0.9rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.mode-tabs button:not(:last-child) {
+  border-right: 1px solid var(--border);
+}
+
+.mode-tabs button.active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.mode-tabs button:hover:not(.active) {
+  background: #21262d;
+  color: var(--text);
+}
+
+.mode-tabs button:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+/* ============================================================================
+   FORM GROUPS
+
+   Vertical label + input pairs with consistent spacing.
+============================================================================ */
+.form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-bottom: 1rem;
+}
+
+.form-group:last-child {
+  margin-bottom: 0;
+}
+
+.form-group label {
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* Subtle hint text beneath a form element */
+.form-hint {
+  font-size: 0.75rem;
+  color: var(--text-dim);
+  margin-top: 0.15rem;
+}
+
+.form-hint code {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0.05em 0.3em;
+  font-size: 0.72rem;
+}
+
+/* highlight an invalid form-group (text input etc.) */
+.form-group.invalid input,
+.form-group.invalid select,
+.form-group.invalid textarea {
+  border-color: var(--danger);
+  background: rgba(248, 81, 73, 0.05);
+}
+
+/* keep danger border when an invalid field is focused */
+.form-group.invalid input:focus,
+.form-group.invalid select:focus,
+.form-group.invalid textarea:focus {
+  outline: 2px solid var(--danger) !important;
+  border-color: var(--danger) !important;
+  box-shadow: 0 0 0 3px rgba(248, 81, 73, 0.3) !important;
+}
+
+/* version-disabled: greyed-out fields not applicable to sd_key_ver <= 2 */
+.form-group.version-disabled {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.form-group.version-disabled label {
+  text-decoration: line-through;
+}
+
+/* ============================================================================
+   FILE DROP ZONE
+
+   Dashed-border area that accepts drag-and-drop or click-to-browse.
+   States:
+     default   - dashed border, muted text
+     hover     - accent border, faint blue tint
+     drag-over - same as hover (set by JS during dragenter/dragover)
+     invalid   - red border + red tint (wrong file type or size)
+     disabled  - dimmed, non-interactive (set during a running job)
+   The hidden <input type="file"> is stretched with `inset: 0` over the entire
+   zone so any click opens the file picker.
+============================================================================ */
+.file-drop {
+  position: relative;
+  border: 2px dashed var(--border);
+  border-radius: var(--radius);
+  /* reserve extra bottom padding so the file name doesn't push the box taller */
+  padding: 1.25rem 1rem 2.5rem;
+  text-align: center;
+  color: var(--text-dim);
+  font-size: 0.85rem;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+/* highlight when file is dragged over or mouse hovering */
+.file-drop:hover,
+.file-drop.drag-over {
+  border-color: var(--accent);
+  background: rgba(88, 166, 255, 0.05);
+}
+
+/* red tint when previous input was rejected or a dragged file is wrong */
+.file-drop.invalid,
+.file-drop.drag-invalid {
+  border-color: var(--danger);
+  background: rgba(248, 81, 73, 0.05);
+}
+
+/* disabled state - prevent pointer interaction feedback */
+.file-drop.disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+.file-drop.disabled:hover,
+.file-drop.disabled.drag-over {
+  /* ignore accent colour when disabled */
+  border-color: var(--border);
+  background: none;
+}
+
+/* invisible file input stretched over the entire drop zone */
+.file-drop input[type="file"] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+/* filename label pinned to the bottom centre of the zone */
+.file-drop .file-name {
+  position: absolute;
+  bottom: 0.5rem;
+  left: 50%;
+  transform: translateX(-50%);
+  color: var(--accent);
+  font-weight: 500;
+  max-width: 90%;
+  /* keep filename on single line and truncate if too long */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* large emoji icon centred above the instruction text */
+.file-drop .file-icon {
+  font-size: 1.6rem;
+  margin-bottom: 0.3rem;
+}
+
+/* ============================================================================
+   TEXT / NUMBER INPUT
+
+   Monospace input field with a dark background and subtle border.
+============================================================================ */
+input[type="text"],
+input[type="number"] {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.55rem 0.75rem;
+  color: var(--text);
+  font-size: 0.9rem;
+  font-family: var(--font-mono);
+  width: 100%;
+  transition: border-color 0.15s;
+  outline: none;
+  /* reset default focus */
+}
+
+input[type="text"]:focus-visible,
+input[type="number"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-color: var(--accent);
+}
+
+input[type="text"]:focus:not(:focus-visible),
+input[type="number"]:focus:not(:focus-visible) {
+  outline: none;
+}
+
+input[type="text"]::placeholder,
+input[type="number"]::placeholder {
+  color: var(--text-dim);
+  font-family: inherit;
+}
+
+/* ============================================================================
+   BUTTONS
+
+   Three variants:
+     .btn-primary   - accent-filled (Run, Download)
+     .btn-secondary - ghost with border (Reset)
+     .btn-danger    - red-filled (currently unused but available)
+   All buttons share dimensions, rounding, and a disabled fade-out.
+============================================================================ */
+
+/* remove the default focus ring and rely on :focus-visible below */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.65rem 1.5rem;
+  border: none;
+  border-radius: var(--radius);
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, opacity 0.15s;
+  outline: none;
+}
+
+.btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: #fff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.btn-danger {
+  background: var(--danger);
+  color: #fff;
+}
+
+.btn-secondary {
+  background: #21262d;
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: #30363d;
+}
+
+/* ============================================================================
+   FOCUS-VISIBLE ACCESSIBILITY
+
+   Global keyboard-focus ring. Mouse / touch focus is suppressed via the
+   outline: none resets above; :focus-visible fires only for keyboard
+   navigation.
+============================================================================ */
+
+/* reset outlines on elements that will be styled manually */
+a,
+button,
+input,
+select,
+textarea,
+.btn,
+.mode-tabs button,
+.advanced-toggle {
+  outline: none;
+}
+
+/* provide a clear ring when keyboard users navigate */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+.btn:focus-visible,
+.mode-tabs button:focus-visible,
+.advanced-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ============================================================================
+   BUTTON ROW
+
+   Flex row for action buttons (Run + Reset). The `.download-row` variant
+   centres its content for result download buttons.
+============================================================================ */
+.btn-row {
+  display: flex;
+  gap: 0.75rem;
+  margin-top: 0.5rem;
+}
+
+/* special row used only for result download buttons */
+.download-row {
+  justify-content: center;
+}
+
+/* ============================================================================
+   PROGRESS BAR
+
+   Thin horizontal bar hidden by default (`visibility: hidden` keeps its layout
+   space reserved). Gains the `.active` class while a job runs.
+
+   In determinate mode the width is set directly by JS. In indeterminate mode a
+   `::after` pseudo-element slides back and forth via the @keyframes
+   indeterminate animation.
+============================================================================ */
+.progress-bar-container {
+  width: 100%;
+  height: 6px;
+  background: var(--bg);
+  border-radius: 3px;
+  overflow: hidden;
+  margin-top: 0.5rem;
+  visibility: hidden;
+  /* hide by default but keep space */
+}
+
+.progress-bar-container.active {
+  visibility: visible;
+}
+
+.progress-bar {
+  position: relative;
+  /* needed to position the pseudo-element used for indeterminate animation */
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  border-radius: 3px;
+  transition: width 0.3s ease;
+}
+
+.progress-bar.indeterminate {
+  /* no width or animation here; handled by ::after */
+}
+
+.progress-bar.indeterminate::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  width: 30%;
+  /* visible segment width */
+  background: var(--accent);
+  animation: indeterminate 1.4s infinite ease-in-out;
+}
+
+@keyframes indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+
+  100% {
+    transform: translateX(440%);
+  }
+}
+
+/* ============================================================================
+   STATUS BADGES
+
+   Pill-shaped labels with a coloured dot and uppercase text.
+
+   States:
+     .idle    - grey dot, muted text
+     .running - accent dot with pulsing animation
+     .success - green dot, static
+     .error   - red dot, static
+============================================================================ */
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem 0.65rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.status-badge.idle {
+  background: #21262d;
+  color: var(--text-dim);
+}
+
+.status-badge.running {
+  background: rgba(88, 166, 255, 0.15);
+  color: var(--accent);
+}
+
+.status-badge.success {
+  background: rgba(63, 185, 80, 0.15);
+  color: var(--success);
+}
+
+.status-badge.error {
+  background: rgba(248, 81, 73, 0.15);
+  color: var(--danger);
+}
+
+/* animated dot inside the badge */
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.status-badge.idle .status-dot {
+  background: var(--text-dim);
+}
+
+.status-badge.running .status-dot {
+  background: var(--accent);
+  animation: pulse 1s infinite;
+}
+
+.status-badge.success .status-dot {
+  background: var(--success);
+}
+
+.status-badge.error .status-dot {
+  background: var(--danger);
+}
+
+/* heartbeat pulse for the running-state dot */
+@keyframes pulse {
+
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.4;
+  }
+}
+
+/* ============================================================================
+   LOG PANEL
+
+   Scrollable monospace text area for timestamped job log messages.
+   Colour-coded severity classes are applied per-line by app.js.
+============================================================================ */
+.log-panel {
+  background: #0d1117;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.75rem 1rem;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.6;
+  max-height: 320px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--text-dim);
+}
+
+.log-panel .log-info {
+  color: var(--text);
+}
+
+.log-panel .log-warning {
+  color: var(--warning);
+}
+
+.log-panel .log-error {
+  color: var(--danger);
+}
+
+.log-panel .log-success {
+  color: var(--success);
+}
+
+/* ============================================================================
+   RESULT / DOWNLOAD AREA
+
+   Hidden by default (`display: none`). Made visible via the mode-conditional
+   rules at the bottom of this file once app.js adds the `.visible` class after
+   a job completes.
+============================================================================ */
+.result-area {
+  display: none;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+/* ============================================================================
+   INFO PANEL - GAME METADATA (decrypt mode only)
+
+   Displays the game icon, title, title ID, and account ID extracted from the
+   decrypted save's param.sfo.
+
+   Mobile-first layout:
+     - Icon sits above the text, centred, capped at 228 x 128 px.
+     - Text lines are truncated with ellipsis to prevent overflow.
+
+   Wide-screen layout (>= 600 px):
+     - Card becomes `position: relative`.
+     - Icon is absolutely positioned on the right side (max 30% width).
+     - Text gets right padding to avoid overlapping the icon.
+============================================================================ */
+
+/* mobile-first: icon sits above text, no extra padding on the right */
+.info-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  overflow: hidden;
+  padding-right: 0;
+}
+
+/* card on narrow screens is in normal flow */
+#card-info-decrypt {
+  position: static;
+}
+
+/* game icon - hidden until app.js reveals it via display style */
+#card-info-decrypt .game-icon {
+  display: none;
+  position: static;
+  margin: 0 auto 0.75rem;
+  max-width: 228px;
+  max-height: 128px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+/* truncate text to a single line with ellipsis to avoid layout breakage */
+.info-panel .info-text p {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* basic text container styling always applies */
+.info-panel .info-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+/* wide-screen layout: side-by-side panel and narrower icon */
+@media (min-width: 600px) {
+  #card-info-decrypt {
+    position: relative;
+  }
+
+  #card-info-decrypt .game-icon {
+    position: absolute;
+    top: 1.5rem;
+    bottom: 1.5rem;
+    right: 1.5rem;
+    max-width: 30%;
+    width: auto;
+    height: auto;
+  }
+
+  .info-panel {
+    flex-direction: row;
+    align-items: stretch;
+    overflow: hidden;
+    /* ensure nothing bleeds out */
+    /* adjust padding to match the reduced icon width */
+    padding-right: calc(30% + 1.5rem);
+  }
+
+  /* text container on left with vertical stacking */
+  .info-panel .info-text {
+    order: 0;
+    flex: 1 1 0%;
+    min-width: 0;
+    /* allow shrinking for ellipsis */
+  }
+}
+
+/* ============================================================================
+   FILE LIST
+
+   Vertical list of per-file download links shown inside a result card. Each
+   row is a dark-background pill with a monospace filename (linked) and a muted
+   size label pushed to the right via `margin-left: auto`.
+============================================================================ */
+.file-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.file-list li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.7rem;
+  background: var(--bg);
+  border-radius: calc(var(--radius) - 2px);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--text);
+  /* allow flex children (especially the link) to shrink so they can ellipsize */
+  min-width: 0;
+}
+
+.file-list li .file-size {
+  margin-left: auto;
+  color: var(--text-dim);
+  font-size: 0.75rem;
+}
+
+.file-list li a {
+  color: var(--accent);
+  text-decoration: none;
+  /* make link flex-grow so it takes available space and can truncate */
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.file-list li a:hover {
+  text-decoration: underline;
+}
+
+/* ============================================================================
+   VISIBILITY HELPERS
+
+   .hidden    - removes the element from layout entirely (!important overrides
+                any display set by mode rules).
+   .invisible - keeps the element in layout flow but makes it non-interactive.
+                Preferred when frequent toggling could trigger costly layout /
+                reflow.
+============================================================================ */
+.hidden {
+  display: none !important;
+}
+
+.invisible {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* ============================================================================
+   MODE-CONDITIONAL VISIBILITY
+
+   All `.decrypt-only` and `.encrypt-only` elements are hidden by default. A
+   class on <body> reveals the matching set:
+
+     body.mode-decrypt -> shows .decrypt-only elements
+     body.mode-encrypt -> shows .encrypt-only elements
+
+   Result areas (`.result-area`) have an extra gate: they must also carry the
+   `.visible` class (added by app.js) to be displayed.
+
+   Note the `!important` overrides - these rules must win over any other
+   display property so the mode switch always takes effect.
+============================================================================ */
+.encrypt-only {
+  display: none !important;
+}
+
+.decrypt-only {
+  display: none !important;
+}
+
+body.mode-decrypt div.decrypt-only:not(.result-area) {
+  display: flex !important;
+  flex-direction: column;
+}
+
+body.mode-decrypt span.decrypt-only {
+  display: inline !important;
+}
+
+body.mode-encrypt div.encrypt-only:not(.result-area) {
+  display: flex !important;
+  flex-direction: column;
+}
+
+body.mode-encrypt span.encrypt-only {
+  display: inline !important;
+}
+
+/* Result areas: hidden by default, shown only with .visible in the correct mode */
+body.mode-decrypt .result-area.decrypt-only.visible {
+  display: flex !important;
+  flex-direction: column;
+}
+
+body.mode-encrypt .result-area.encrypt-only.visible {
+  display: flex !important;
+  flex-direction: column;
+}
+
+/* Info panel: hidden unless explicitly made visible (used for decrypted save metadata) */
+body.mode-decrypt .info-area.decrypt-only.visible {
+  display: flex !important;
+  flex-direction: column;
+}
+
+body.mode-encrypt .info-area.encrypt-only.visible {
+  display: flex !important;
+  flex-direction: column;
+}
+
+/* ============================================================================
+   ADVANCED PANEL (encrypt mode only)
+
+   Collapsible section exposing the PFS encryption parameters.
+
+   Structure:
+     .advanced-toggle  - clickable header with a rotating chevron
+     .advanced-body    - hidden container; gains `.open` to expand
+       .advanced-note  - warning banner (amber themed)
+       .advanced-grid  - 2-column CSS grid of form-group inputs
+============================================================================ */
+
+/* toggle button - full-width, accent-coloured, with rotating chevron */
+.advanced-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 0;
+  cursor: pointer;
+  user-select: none;
+  color: var(--accent);
+  font-size: 0.85rem;
+  font-weight: 500;
+  border: none;
+  background: none;
+  width: 100%;
+  text-align: left;
+}
+
+.advanced-toggle:hover {
+  color: var(--accent-hover);
+}
+
+.advanced-toggle .chevron {
+  display: inline-block;
+  transition: transform 0.2s;
+  font-size: 0.7rem;
+}
+
+.advanced-toggle.open .chevron {
+  transform: rotate(90deg);
+}
+
+/* collapsible body - hidden until the `.open` class is added */
+.advanced-body {
+  display: none;
+  flex-direction: column;
+  gap: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+  margin-top: 0.25rem;
+}
+
+.advanced-body.open {
+  display: flex;
+}
+
+/* 2-column grid layout for advanced parameter fields.
+   Collapses to a single column on mobile (<= 600 px). */
+.advanced-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem 1rem;
+}
+
+@media (max-width: 600px) {
+  .advanced-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.advanced-grid .form-group {
+  margin-bottom: 0;
+}
+
+/* inputs and selects inside the grid - dark background, monospace font */
+.advanced-grid input[type="text"],
+.advanced-grid input[type="number"],
+.advanced-grid select {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.5rem 0.7rem;
+  color: var(--text);
+  font-size: 0.82rem;
+  font-family: var(--font-mono);
+  width: 100%;
+  transition: border-color 0.15s;
+}
+
+.advanced-grid input[type="text"]:focus-visible,
+.advanced-grid input[type="number"]:focus-visible,
+.advanced-grid select:focus-visible {
+  border-color: var(--accent);
+}
+
+/* hide any non-visible focus ring if scripting focuses element */
+.advanced-grid input[type="text"]:focus:not(:focus-visible),
+.advanced-grid input[type="number"]:focus:not(:focus-visible),
+.advanced-grid select:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* custom <select> chevron (inline SVG data-URI replaces browser default) */
+.advanced-grid select {
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='%238b949e' viewBox='0 0 16 16'%3E%3Cpath d='M4.427 7.427l3.396 3.396a.25.25 0 00.354 0l3.396-3.396A.25.25 0 0011.396 7H4.604a.25.25 0 00-.177.427z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.6rem center;
+  padding-right: 1.8rem;
+}
+
+/* toggle switch row (Encrypted / Signed flags) */
+.toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+/* iOS-style toggle switch - hidden checkbox with a styled slider */
+.toggle-switch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.toggle-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.toggle-switch .slider {
+  position: absolute;
+  inset: 0;
+  background: #30363d;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 0.2s;
+}
+
+.toggle-switch .slider::before {
+  content: '';
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  left: 3px;
+  bottom: 3px;
+  background: #8b949e;
+  border-radius: 50%;
+  transition: transform 0.2s, background 0.2s;
+}
+
+.toggle-switch input:checked+.slider {
+  background: var(--accent);
+}
+
+.toggle-switch input:checked+.slider::before {
+  transform: translateX(16px);
+  background: #fff;
+}
+
+.toggle-label {
+  font-size: 0.82rem;
+  color: var(--text);
+  cursor: pointer;
+}
+
+/* amber-themed caution note at the top of the advanced body */
+.advanced-note {
+  font-size: 0.75rem;
+  color: var(--text-dim);
+  line-height: 1.5;
+  padding: 0.5rem 0.7rem;
+  background: rgba(210, 153, 34, 0.08);
+  border: 1px solid rgba(210, 153, 34, 0.2);
+  border-radius: var(--radius);
+}
+
+.advanced-note strong {
+  color: var(--warning);
+}
+
+/* span full grid width (used for wide hex inputs like crypt seed) */
+.full-width {
+  grid-column: 1 / -1;
+}
+
+/* ============================================================================
+   RESPONSIVE ADJUSTMENTS (<= 600 px)
+
+   Tighten padding and allow the header subtitle to wrap below the title.
+============================================================================ */
+@media (max-width: 600px) {
+  main {
+    padding: 1rem;
+  }
+
+  .card {
+    padding: 1rem;
+  }
+
+  header {
+    padding: 1rem;
+    flex-wrap: wrap;
+  }
+
+  header .subtitle {
+    margin-left: 0;
+    width: 100%;
+  }
+}
+
+/* ============================================================================
+   TOOLTIP (info-tip icons)
+
+   Hover-activated tooltip positioned by JavaScript using a shared #tooltip
+   element with position:fixed so it is always clamped to the viewport and
+   never triggers horizontal scroll.
+============================================================================ */
+.info-tip {
+  cursor: help;
+  color: var(--text-dim);
+  font-size: 0.8rem;
+}
+
+#tooltip {
+  position: fixed;
+  background: #30363d;
+  color: var(--text);
+  padding: 0.4rem 0.65rem;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  white-space: normal;
+  width: max-content;
+  max-width: min(500px, calc(100vw - 1.5rem));
+  word-wrap: break-word;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.1s;
+}
+
+#tooltip.visible {
+  opacity: 1;
+}
+
+/* ============================================================================
+   HEADER NAVIGATION LINK
+
+   Used on secondary pages (e.g. status.html) to link back to the main UI
+   without a full-width subtitle.
+============================================================================ */
+.header-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 1.2rem;
+}
+
+.header-link {
+  color: var(--text-dim);
+  font-size: 0.85rem;
+  text-decoration: none;
+  transition: color 0.15s;
+}
+
+.header-link:hover {
+  color: var(--accent);
+}
+
+/* ============================================================================
+   MAIN - WIDE VARIANT
+
+   Increases the centred column to 860 px for pages whose content (e.g. the
+   status stat-grid) benefits from a little extra breathing room.
+============================================================================ */
+main.wide {
+  max-width: 860px;
+}
+
+/* ============================================================================
+   STATUS PAGE
+
+   Styles for the `/status.html` runtime statistics page. All classes in this
+   section are status-page-specific and will not affect index.html.
+============================================================================ */
+
+/* --- Live-refresh indicator bar ------------------------------------------ */
+.status-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.status-bar h2 {
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.refresh-badge {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--text-dim);
+}
+
+.refresh-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  flex-shrink: 0;
+}
+
+/* Re-use the shared `pulse` keyframes defined in the STATUS BADGES section. */
+.refresh-dot.live {
+  background: var(--success);
+  animation: pulse 2s infinite;
+}
+
+.refresh-dot.error {
+  background: var(--danger);
+  animation: none;
+}
+
+/* --- Inline error banner ------------------------------------------------- */
+.error-msg {
+  font-size: 0.83rem;
+  color: var(--danger);
+  padding: 0.5rem 0.75rem;
+  background: rgba(248, 81, 73, 0.08);
+  border: 1px solid rgba(248, 81, 73, 0.25);
+  border-radius: var(--radius);
+}
+
+/* --- Section divider label ----------------------------------------------- */
+.section-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+
+/* --- Stat grid ----------------------------------------------------------- */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 1rem;
+}
+
+.stat-item {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1rem 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.stat-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+}
+
+.stat-value {
+  font-size: 1.55rem;
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+
+.stat-value.accent {
+  color: var(--accent);
+}
+
+.stat-value.danger {
+  color: var(--danger);
+}
+
+.stat-sub {
+  font-size: 0.75rem;
+  color: var(--text-dim);
+}
+
+/* --- Skeleton loader ----------------------------------------------------- */
+.skeleton {
+  background: linear-gradient(90deg, var(--border) 25%, #3d444d 50%, var(--border) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s infinite;
+  border-radius: 4px;
+  height: 1.55rem;
+  width: 60%;
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+/* --- Status page responsive ---------------------------------------------- */
+@media (max-width: 600px) {
+  main.wide {
+    padding: 1rem;
+  }
+
+  .header-right {
+    margin-left: 0;
+    width: 100%;
+  }
+}
+
+/* ============================================================================
+   AUTH PAGE
+
+   Styles for the `/auth.html` API key entry page. The card is narrower than
+   the main tool and vertically centred in the remaining viewport height to
+   feel like a focused sign-in screen.
+============================================================================ */
+
+/* Full-height centred column so the card sits in the middle of the page. */
+.auth-layout {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding-top: 3rem;
+  padding-bottom: 3rem;
+}
+
+/* Constrain the card width so it doesn't stretch on wide screens. */
+.auth-card {
+  width: 100%;
+  max-width: 420px;
+}
+
+/* Subtle description text beneath the card heading. */
+.auth-hint {
+  font-size: 0.85rem;
+  color: var(--text-dim);
+  margin-bottom: 1.25rem;
+  line-height: 1.5;
+}
+
+/* Push the Continue button to the right of the card. */
+.auth-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 1.25rem;
+}
+
+/* Loading skeleton shown while the silent key-check is in flight. */
+.auth-checking {
+  padding: 2rem 0;
+  text-align: center;
+}

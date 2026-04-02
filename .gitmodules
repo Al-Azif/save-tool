@@ -1,0 +1,6 @@
+[submodule "external/banned"]
+	path = external/banned
+	url = https://github.com/x509cert/banned.git
+[submodule "external/json"]
+	path = external/json
+	url = https://github.com/nlohmann/json.git

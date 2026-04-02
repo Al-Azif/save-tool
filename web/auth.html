@@ -1,0 +1,66 @@
+<!--
+  File:            auth.html
+  Summary:         API key authentication page for the PS4 Save Data Tool.
+  Description:     Provides a dedicated entry point for supplying an API key
+                   before accessing the main tool. On page load the script
+                   tests any key already in sessionStorage; if valid the user
+                   is forwarded to the main page immediately. If authentication
+                   is not configured on the server (pre-routing filter
+                   disabled), the same silent redirect happens without a key.
+                   When no valid key exists the page shows a form; submitting
+                   it calls GET /api/auth with the key in the X-Api-Key header.
+                   200 stores the key and redirects to /; 401 shows an inline
+                   error.
+  Responsibilities:
+    - Validate stored API key silently on page load.
+    - Show authentication form when no valid key exists.
+    - Store valid key in sessionStorage and redirect to `/`.
+    - Display inline error messages for failed auth attempts.
+  Notes:           All interactive logic lives in auth.js, loaded with "defer".
+-->
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>編集 &mdash; Sign In</title>
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <header>
+      <h1><span>編集</span> Save Data Tool</h1>
+      <div class="header-right">
+        <a class="header-link" href="/status">&#9432; Status</a>
+      </div>
+    </header>
+    <main id="auth-main" class="auth-layout">
+      <div class="card auth-card" id="auth-card" style="display:none">
+        <h2>
+          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
+            viewBox="0 0 24 24">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+          </svg>
+          Authentication Required
+        </h2>
+        <p class="auth-hint">Enter the API key to access the save data tool.</p>
+        <div class="form-group" id="key-group">
+          <label for="auth-key">API Key</label>
+          <input type="text" id="auth-key" placeholder="Paste your API key here"
+            spellcheck="false" autocomplete="off">
+        </div>
+        <div class="error-msg" id="auth-error" style="display:none"></div>
+        <div class="auth-actions">
+          <button type="button" class="btn btn-primary" id="auth-submit">
+          Continue &#8594;
+          </button>
+        </div>
+      </div>
+      <!-- Shown while the silent key-check is in flight -->
+      <div class="auth-checking" id="auth-checking">
+        <div class="skeleton" style="width:120px;height:1.1rem;margin:0 auto;"></div>
+      </div>
+    </main>
+    <script src="auth.js" defer></script>
+  </body>
+</html>

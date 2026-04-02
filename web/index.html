@@ -1,0 +1,441 @@
+<!--
+  File:            index.html
+  Summary:         Single-page application front-end for the PS4 Save
+                   Data Tool.
+  Description:     Provides the entire user interface for uploading,
+                   decrypting, and (when enabled) re-encrypting PS4
+                   save-data images. Communicates with the Drogon REST
+                   API served from the same origin at /api/*.
+  Responsibilities:
+    - Layout (top to bottom):
+      1. Header - branding and subtitle.
+      2. Authentication card - optional API key input.
+      3. Mode selector - decrypt / encrypt tabs.
+      4. Input files card - sealed key, save data, modified
+         files (encrypt only), Open PSID (decrypt only).
+      5. Advanced parameters card - auto-populated with safe
+         defaults; only visible in encrypt mode.
+      6. Action buttons - Run and Reset, plus a progress bar.
+      7. Status & Log panels - one per mode, shown
+         conditionally.
+      8. Game Info panel - icon, title, title ID, account ID
+         (decrypt only).
+      9. Result panels - file listing with per-file download
+         links, plus a bulk download button.
+    - Visibility driven by CSS classes: elements annotated with
+      "decrypt-only" or "encrypt-only" are shown or hidden by
+      toggling a class on <body> (mode-decrypt / mode-encrypt).
+      Result areas additionally require a "visible" class set by
+      app.js once a job completes.
+  Notes:           All interactive behaviour lives in app.js (loaded
+                   with "defer" so the DOM is guaranteed to exist
+                   before any code runs).
+-->
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>編集 &mdash; Save Data Tool</title>
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <!-- ======================================================================
+      HEADER - application name and tagline
+    ======================================================================= -->
+    <header>
+      <h1><span>編集</span> Save Data Tool</h1>
+      <!-- <span class="subtitle">Decrypt & Encrypt PS4 Save Data</span> -->
+      <span class="subtitle"><a href="/status" class="header-link">&#9432; Status</a></span>
+    </header>
+    <!-- ======================================================================
+      MAIN CONTENT AREA
+    ======================================================================= -->
+    <main>
+
+      <!-- --------------------------------------------------------------------
+        Mode selector (decrypt / encrypt tabs)
+      --------------------------------------------------------------------- -->
+      <div class="card">
+        <h2>
+          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"/>
+          </svg>
+          Mode
+        </h2>
+        <div class="mode-tabs">
+          <button type="button" class="active" data-mode="decrypt">
+          &#128275; Decrypt
+          </button>
+          <button type="button" data-mode="encrypt" id="mode-encrypt-btn">
+          &#128274; Encrypt
+          </button>
+        </div>
+      </div>
+      <!-- --------------------------------------------------------------------
+        Input files card
+
+        Contains the file-drop zones for the sealed key and save data (decrypt
+        mode), or save files ZIP (encrypt mode), plus optional Open PSID hex
+        field (decrypt only).
+      --------------------------------------------------------------------- -->
+      <div class="card" id="card-inputs">
+        <h2>
+          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+          </svg>
+          Input Files
+        </h2>
+        <!-- Sealed Key File - decrypt mode only. Must be exactly 96 bytes. -->
+        <div class="form-group decrypt-only">
+          <label for="input-sealedkey">
+          Sealed Key File (.bin)
+          <span class="info-tip" data-tip="The 96 byte sealed key file">&#9432;</span>
+          </label>
+          <div class="file-drop" id="drop-sealedkey">
+            <div class="file-icon">&#128273;</div>
+            <div>Drag & drop or <strong>click to browse</strong></div>
+            <div class="file-name" id="sealedkey-file-name"></div>
+            <input type="file" id="input-sealedkey" accept=".bin">
+          </div>
+        </div>
+        <!-- Save Data File - decrypt mode only. The encrypted save image to decrypt. -->
+        <div class="form-group decrypt-only" id="fg-save-file">
+          <label for="input-save">
+          Save Data File
+          <span class="info-tip" data-tip="The encrypted save data image file">&#9432;</span>
+          </label>
+          <div class="file-drop" id="drop-save">
+            <div class="file-icon">&#128451;</div>
+            <div>Drag & drop or <strong>click to browse</strong></div>
+            <div class="file-name" id="save-file-name"></div>
+            <input type="file" id="input-save">
+          </div>
+        </div>
+        <!-- ------------------------------------------------------------------
+          Save Files ZIP - encrypt mode only.
+
+          Contains user's save data files to be encrypted into a new save. Must
+          include `sce_sys/icon0.png`, `sce_sys/keystone`, and
+          `sce_sys/param.sfo`.
+        ------------------------------------------------------------------- -->
+        <div class="form-group encrypt-only" id="fg-save-zip">
+          <label for="input-save-zip">
+          Save Files (.zip)
+          <span class="info-tip" data-tip="ZIP archive containing save data files">&#9432;</span>
+          </label>
+          <div class="file-drop" id="drop-save-zip">
+            <div class="file-icon">&#128230;</div>
+            <div>Drag & drop or <strong>click to browse</strong></div>
+            <div class="file-name" id="save-zip-file-name"></div>
+            <input type="file" id="input-save-zip" accept=".zip">
+          </div>
+          <div class="form-hint">Must contain <code>sce_sys/icon0.png</code>, <code>sce_sys/keystone</code>, and <code>sce_sys/param.sfo</code></div>
+        </div>
+        <!-- Open PSID (hex, optional) - decrypt mode only. -->
+        <div class="form-group decrypt-only">
+          <label for="input-psid">
+          Open PSID (optional, hex)
+          <span class="info-tip" data-tip="Used for additional verification of the save data">&#9432;</span>
+          </label>
+          <input type="text" id="input-psid" placeholder="e.g. 0123456789ABCDEF0123456789ABCDEF" maxlength="32" spellcheck="false" autocomplete="off">
+        </div>
+      </div>
+      <!-- --------------------------------------------------------------------
+        Advanced Parameters (encrypt mode only)
+
+        These fields control PFS image and encryption parameters for the from-
+        scratch save creation. Sensible defaults are provided; the panel is
+        hidden behind a collapsible toggle to keep the default UI clean.
+      --------------------------------------------------------------------- -->
+      <div class="card encrypt-only" id="card-advanced" style="flex-direction:column;">
+        <button type="button" class="advanced-toggle" id="adv-toggle">
+        <span class="chevron">&#9654;</span>
+        Advanced Parameters
+        </button>
+        <div class="advanced-body" id="adv-body">
+          <div class="advanced-note">
+            <strong>&#9888; Note:</strong> These parameters control how the save data is created and encrypted.
+            The defaults should work for most cases. Some options are only available if the Save Data Version is set to 3 or higher.
+            Only modify if you know what you're doing.
+          </div>
+          <div class="advanced-grid" id="adv-fields">
+            <!-- PFS Format - inode format selector (32/64-bit, signed/unsigned) -->
+            <div class="form-group">
+              <label for="adv-pfs-format">
+              PFS Format
+              <span class="info-tip" data-tip="PFS inode format: 32/64-bit, signed/unsigned">&#9432;</span>
+              </label>
+              <select id="adv-pfs-format">
+                <option value="0">PFS_FORMAT_32</option>
+                <option value="1" selected>PFS_FORMAT_32_SIGNED</option>
+                <option value="2">PFS_FORMAT_64</option>
+                <option value="3">PFS_FORMAT_64_SIGNED</option>
+              </select>
+            </div>
+            <!-- Copy Counter -->
+            <div class="form-group">
+              <label for="adv-copy-ctr">
+              Copy Counter
+              <span class="info-tip" data-tip="Auth code copy counter. 0 for new saves.">&#9432;</span>
+              </label>
+              <input type="number" id="adv-copy-ctr" value="0" min="0" step="1" spellcheck="false" autocomplete="off">
+            </div>
+            <!-- Basic Block Size - PFS block size (power of 2, 0x1000 - 0x800000) -->
+            <div class="form-group">
+              <label for="adv-block-size">
+              Basic Block Size
+              <span class="info-tip" data-tip="PFS basic block size (power of 2, 0x1000-0x800000)">&#9432;</span>
+              </label>
+              <select id="adv-block-size">
+                <option value="4096">0x1000 (4 KB)</option>
+                <option value="8192">0x2000 (8 KB)</option>
+                <option value="16384">0x4000 (16 KB)</option>
+                <option value="32768" selected>0x8000 (32 KB)</option>
+                <option value="65536">0x10000 (64 KB)</option>
+                <option value="131072">0x20000 (128 KB)</option>
+                <option value="262144">0x40000 (256 KB)</option>
+                <option value="524288">0x80000 (512 KB)</option>
+                <option value="1048576">0x100000 (1 MB)</option>
+                <option value="2097152">0x200000 (2 MB)</option>
+                <option value="4194304">0x400000 (4 MB)</option>
+                <option value="8388608">0x800000 (8 MB)</option>
+              </select>
+            </div>
+            <!-- Number of Blocks - leave 0 to read SAVEDATA_BLOCKS from param.sfo -->
+            <div class="form-group">
+              <label for="adv-num-blocks">
+              Number of Blocks
+              <span class="info-tip" data-tip="Override the PFS image block count. Leave 0 (default) to use the SAVEDATA_BLOCKS value from `sce_sys/param.sfo`. If the value is smaller than 96 or the data requires more blocks, it will be raised automatically.">&#9432;</span>
+              </label>
+              <input type="number" id="adv-num-blocks" value="0" min="0" step="1" spellcheck="false" autocomplete="off">
+            </div>
+            <!-- SD Key Version - content key version -->
+            <div class="form-group">
+              <label for="adv-sd-key-ver">
+              Save Data Version
+              <span class="info-tip" data-tip="Content key version used for key derivation">&#9432;</span>
+              </label>
+              <select id="adv-sd-key-ver">
+                <option value="1">1</option>
+              </select>
+            </div>
+            <!-- Sealed Key Version -->
+            <div class="form-group">
+              <label for="adv-sealed-key-ver">
+              Sealed Key Version
+              <span class="info-tip" data-tip="Version number for the generated sealed key file">&#9432;</span>
+              </label>
+              <select id="adv-sealed-key-ver">
+                <option value="1">1</option>
+              </select>
+            </div>
+            <!-- Game PAID - optional, 16 hex characters (8 bytes) -->
+            <div class="form-group">
+              <label for="adv-game-paid">
+              Game PAID (hex, optional)
+              <span class="info-tip" data-tip="Program Authority ID for the game title. 16 hex characters (8 bytes). Leave empty to use zeroed value (default).">&#9432;</span>
+              </label>
+              <input type="text" id="adv-game-paid" placeholder="Empty = zeroed (default)" maxlength="16" spellcheck="false" autocomplete="off">
+            </div>
+            <!-- ShellUI PAID - dropdown with known valid values -->
+            <div class="form-group">
+              <label for="adv-shellui-paid">
+              ShellUI PAID
+              <span class="info-tip" data-tip="Program Authority ID for Shell UI. SHELLUI (0x380000000000000F) is the recommended default.">&#9432;</span>
+              </label>
+              <select id="adv-shellui-paid">
+                <option value="0000000000000000">Zero'd (0x0000000000000000)</option>
+                <option value="380000000000000F" selected>SHELLUI (0x380000000000000F)</option>
+                <option value="3800000000000010">SHELLCORE (0x3800000000000010)</option>
+                <option value="3800000000000015">NPXS21003 (0x3800000000000015)</option>
+                <option value="3800000000000033">SECURE UI PROCESS (0x3800000000000033)</option>
+              </select>
+            </div>
+            <!-- Crypt Seed - optional, 32 hex characters (16 bytes) -->
+            <div class="form-group full-width">
+              <label for="adv-crypt-seed">
+              PFS Crypt Seed (hex, optional)
+              <span class="info-tip" data-tip="Leave empty to auto-generate a random seed.">&#9432;</span>
+              </label>
+              <input type="text" id="adv-crypt-seed" placeholder="Empty = randomly generated" maxlength="32" spellcheck="false" autocomplete="off">
+            </div>
+            <!-- Open PSID - optional, 32 hex characters (16 bytes) -->
+            <div class="form-group full-width">
+              <label for="adv-open-psid">
+              Open PSID (hex, optional)
+              <span class="info-tip" data-tip="Optional Open PSID to embed in the save. Leave empty to keep the default zeroed value.">&#9432;</span>
+              </label>
+              <input type="text" id="adv-open-psid" placeholder="Empty = zeroed (default)" maxlength="32" spellcheck="false" autocomplete="off">
+            </div>
+            <!-- Partial IDPS - optional, 8 hex characters (4 bytes) -->
+            <div class="form-group full-width">
+              <label for="adv-partial-idps">
+              Partial IDPS (hex, optional)
+              <span class="info-tip" data-tip="First 4 bytes of the console IDPS written into the PFS header. Leave empty to keep the default zeroed value.">&#9432;</span>
+              </label>
+              <input type="text" id="adv-partial-idps" placeholder="Empty = zeroed (default)" maxlength="8" spellcheck="false" autocomplete="off">
+            </div>
+            <!-- Account ID override - optional, 16 hex characters (8 bytes), patches `sce_sys/param.sfo` -->
+            <div class="form-group full-width">
+              <label for="adv-account-id">
+              Account ID Override (hex, optional)
+              <span class="info-tip" data-tip="Replaces the ACCOUNT_ID field in `sce_sys/param.sfo` before encryption. Leave empty to keep the value from the uploaded ZIP.">&#9432;</span>
+              </label>
+              <input type="text" id="adv-account-id" placeholder="Empty = use value from `sce_sys/param.sfo`" maxlength="16" spellcheck="false" autocomplete="off">
+            </div>
+            <!-- Flags: Encrypted / Signed toggle switches -->
+            <div class="form-group">
+              <label>Flags</label>
+              <div class="toggle-row">
+                <label class="toggle-switch">
+                <input type="checkbox" id="adv-is-encrypted" checked>
+                <span class="slider"></span>
+                </label>
+                <span class="toggle-label">Encrypted</span>
+              </div>
+            </div>
+            <div class="form-group">
+              <label>&nbsp;</label>
+              <div class="toggle-row">
+                <label class="toggle-switch">
+                <input type="checkbox" id="adv-is-signed" checked>
+                <span class="slider"></span>
+                </label>
+                <span class="toggle-label">Signed</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- --------------------------------------------------------------------
+        Action buttons & progress bar
+
+        The Run button label updates dynamically ("Decrypt" / "Encrypt") via
+        `app.js` when the mode changes. The progress bar is hidden by default
+        and made visible during a running job.
+      --------------------------------------------------------------------- -->
+      <div class="card">
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" id="btn-run">
+          <span id="btn-run-label">&#9654; Decrypt</span>
+          </button>
+          <button type="button" class="btn btn-secondary" id="btn-reset">
+          &#8635; Reset
+          </button>
+        </div>
+        <div class="progress-bar-container" id="progress-container">
+          <div class="progress-bar" id="progress-bar"></div>
+        </div>
+      </div>
+      <!-- --------------------------------------------------------------------
+        Status & Log panels (one per mode)
+
+        Each panel contains a status badge (idle / running / success / error)
+        and a scrollable log area that receives timestamped messages from
+        `app.js`. The log area uses aria-live="polite" so screen readers
+        announce new entries without interrupting the user.
+      --------------------------------------------------------------------- -->
+      <!-- Decrypt status & log -->
+      <div class="card decrypt-only" id="card-status-decrypt">
+        <h2>
+          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path d="M12 20h9"/>
+            <path d="M16.5 3.5a2.121 2.121 0 113 3L7 19l-4 1 1-4L16.5 3.5z"/>
+          </svg>
+          Status & Log
+          <span class="status-badge idle" id="status-badge-decrypt" role="status">
+          <span class="status-dot"></span>
+          <span id="status-text-decrypt">Idle</span>
+          </span>
+        </h2>
+        <div class="log-panel" id="log-panel-decrypt" aria-live="polite">Waiting for action...</div>
+      </div>
+      <!-- Encrypt status & log -->
+      <div class="card encrypt-only" id="card-status-encrypt">
+        <h2>
+          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path d="M12 20h9"/>
+            <path d="M16.5 3.5a2.121 2.121 0 113 3L7 19l-4 1 1-4L16.5 3.5z"/>
+          </svg>
+          Status & Log
+          <span class="status-badge idle" id="status-badge-encrypt" role="status">
+          <span class="status-dot"></span>
+          <span id="status-text-encrypt">Idle</span>
+          </span>
+        </h2>
+        <div class="log-panel" id="log-panel-encrypt" aria-live="polite">Waiting for action...</div>
+      </div>
+      <!-- --------------------------------------------------------------------
+        Game Info panel (decrypt mode only)
+
+        Shown once a decrypt job completes. Displays the game icon (fetched via
+        download-file with the API key header), title, title ID, and account ID
+        - all extracted from the decrypted save's param.sfo.
+      --------------------------------------------------------------------- -->
+      <div class="card result-area decrypt-only" id="card-info-decrypt">
+        <h2>
+          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="10"/>
+            <path d="M12 8v4l3 3"/>
+          </svg>
+          Game Info
+        </h2>
+        <img id="game-icon-decrypt" class="game-icon" alt="Game icon" />
+        <div class="info-panel">
+          <div class="info-text">
+            <p><strong>Title:</strong> <span id="game-title-decrypt">&mdash;</span></p>
+            <p><strong>Title&nbsp;ID:</strong> <span id="title-id-decrypt">&mdash;</span></p>
+            <p><strong>Account&nbsp;ID:</strong> <span id="account-id-decrypt">&mdash;</span></p>
+          </div>
+        </div>
+      </div>
+      <!-- --------------------------------------------------------------------
+        Result panels (one per mode)
+
+        Each contains a content area (populated by `app.js` with a file list or
+        a status message) and a download button that fetches the zipped result
+        archive from the server.
+      --------------------------------------------------------------------- -->
+      <!-- Decrypt result -->
+      <div class="card result-area decrypt-only" id="result-area-decrypt">
+        <h2>
+          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          Result
+        </h2>
+        <div id="result-content-decrypt"></div>
+        <div class="btn-row download-row">
+          <button type="button" class="btn btn-primary" id="btn-download-decrypt">
+          &#11015; Download Archive
+          </button>
+        </div>
+      </div>
+      <!-- Encrypt result -->
+      <div class="card result-area encrypt-only" id="result-area-encrypt">
+        <h2>
+          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          Result
+        </h2>
+        <div id="result-content-encrypt"></div>
+        <div class="btn-row download-row">
+          <button type="button" class="btn btn-primary" id="btn-download-encrypt">
+          &#11015; Download Archive
+          </button>
+        </div>
+      </div>
+    </main>
+    <!-- Shared tooltip element - positioned and shown by app.js -->
+    <div id="tooltip" role="tooltip"></div>
+    <!-- Application logic - defer ensures the DOM exists before execution -->
+    <script src="app.js" defer></script>
+  </body>
+</html>

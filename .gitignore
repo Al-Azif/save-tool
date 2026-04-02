@@ -1,0 +1,49 @@
+# NEVER include this file
+/keys.json
+
+# IDE configs
+/.vscode/*
+!/.vscode/c_cpp_properties.json
+!/.vscode/tasks.json
+
+# Build artifacts
+/CMakeCache.txt
+/CMakeFiles/
+/cmake_install.cmake
+/include/cmake_vars.h
+/Makefile
+
+/src/CMakeFiles/
+/src/cmake_install.cmake
+/src/libSAVE.a
+/src/Makefile
+
+/tests/CMakeFiles/
+/tests/cmake_install.cmake
+/tests/Makefile
+
+/bin/
+/build/
+
+# Linting artifacts
+/cppcheck.log
+/flawfinder_include.log
+/flawfinder_src.log
+/flawfinder_tests.log
+
+# Static analysis artifacts
+*.PVS-Studio-*.i.tmp
+*.PVS-Studio.cfg
+*.PVS-Studio.i
+/compile_commands.json
+/pvs-studio.log
+/pvs-report.json
+/pvs-report/
+
+# Coverage/Testing artifacts
+/*.profraw
+/*.profdata
+/coverage_html/
+/coverage.txt
+CTestTestfile.cmake
+/Testing/

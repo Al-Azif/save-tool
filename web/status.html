@@ -1,0 +1,146 @@
+<!--
+  File:            status.html
+  Summary:         Server status page for the PS4 Save Data Tool.
+  Description:     Fetches GET /api/status on load and every 5 seconds, then
+                   renders the returned JSON fields into a live-updating grid.
+                   The /api/status endpoint is public and does not require an
+                   API key.
+  Responsibilities:
+    - Display server statistics fetched from /api/status.
+    - Auto-refresh statistics every 5 seconds.
+    - Render JSON fields into live-updating grid tiles.
+  Notes:           Styles shared with the main UI via style.css
+                   (status-page-specific rules live in the STATUS PAGE section
+                   at the bottom of that file). All interactive logic lives in
+                   status.js, loaded with "defer".
+-->
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>編集 &mdash; Server Status</title>
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <header>
+      <h1><span>編集</span> Server Status</h1>
+      <div class="header-right">
+        <a class="header-link" href="/">&#8592; Back to Tool</a>
+      </div>
+    </header>
+    <main class="wide">
+      <!-- Live indicator + section title -->
+      <div class="status-bar">
+        <h2>Runtime Statistics</h2>
+        <div class="refresh-badge">
+          <div class="refresh-dot" id="refresh-dot"></div>
+          <span id="refresh-label">Connecting&hellip;</span>
+        </div>
+      </div>
+      <!-- Inline error -->
+      <div class="error-msg" id="error-msg" style="display:none"></div>
+      <!-- ====================================================================
+        Runtime section
+      ===================================================================== -->
+      <div class="section-label">Runtime</div>
+      <div class="stat-grid" id="grid-runtime">
+        <div class="stat-item">
+          <div class="stat-label">Uptime</div>
+          <div class="stat-value accent" id="val-uptime">
+            <div class="skeleton"></div>
+          </div>
+          <!-- <div class="stat-sub" id="sub-uptime"></div> -->
+        </div>
+        <div class="stat-item">
+          <div class="stat-label">Threads</div>
+          <div class="stat-value" id="val-threads">
+            <div class="skeleton"></div>
+          </div>
+          <div class="stat-sub">I/O threads</div>
+        </div>
+        <div class="stat-item">
+          <div class="stat-label">Running Jobs</div>
+          <div class="stat-value" id="val-running">
+            <div class="skeleton"></div>
+          </div>
+          <div class="stat-sub" id="sub-running"></div>
+        </div>
+        <div class="stat-item">
+          <div class="stat-label">Available Jobs</div>
+          <div class="stat-value accent" id="val-available">
+            <div class="skeleton"></div>
+          </div>
+          <div class="stat-sub" id="sub-available"></div>
+        </div>
+        <div class="stat-item">
+          <div class="stat-label">Total Jobs</div>
+          <div class="stat-value" id="val-total">
+            <div class="skeleton"></div>
+          </div>
+          <div class="stat-sub">all states</div>
+        </div>
+        <div class="stat-item">
+          <div class="stat-label">Completed Jobs</div>
+          <div class="stat-value accent" id="val-complete">
+            <div class="skeleton"></div>
+          </div>
+          <div class="stat-sub">since start</div>
+        </div>
+        <div class="stat-item">
+          <div class="stat-label">Failed Jobs</div>
+          <div class="stat-value danger" id="val-failed">
+            <div class="skeleton"></div>
+          </div>
+          <div class="stat-sub">since start</div>
+        </div>
+      </div>
+      <!-- ====================================================================
+        Configuration section
+      ===================================================================== -->
+      <div class="section-label">Configuration</div>
+      <div class="stat-grid">
+        <div class="stat-item">
+          <div class="stat-label">Version</div>
+          <div class="stat-value accent" id="val-version">
+            <div class="skeleton"></div>
+          </div>
+          <div class="stat-sub" id="sub-build-date"></div>
+        </div>
+        <div class="stat-item">
+          <div class="stat-label">Max Upload</div>
+          <div class="stat-value" id="val-max-upload">
+            <div class="skeleton"></div>
+          </div>
+          <div class="stat-sub">MB per request</div>
+        </div>
+        <div class="stat-item">
+          <div class="stat-label">Job TTL</div>
+          <div class="stat-value" id="val-job-ttl">
+            <div class="skeleton"></div>
+          </div>
+          <div class="stat-sub">minutes</div>
+        </div>
+      </div>
+      <!-- ====================================================================
+        Key store section
+      ===================================================================== -->
+      <div class="section-label">Key Store</div>
+      <div class="stat-grid">
+        <div class="stat-item">
+          <div class="stat-label">Save Data Key Slots</div>
+          <div class="stat-value" id="val-sd-slots">
+            <div class="skeleton"></div>
+          </div>
+        </div>
+        <div class="stat-item">
+          <div class="stat-label">Sealed Key Slots</div>
+          <div class="stat-value" id="val-sealed-slots">
+            <div class="skeleton"></div>
+          </div>
+        </div>
+      </div>
+    </main>
+    <script src="status.js" defer></script>
+  </body>
+</html>
