@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <filesystem> // std::filesystem::exists, std::filesystem::file_size, std::filesystem::path, std::filesystem::remove_all
 #include <fstream>    // std::ofstream, std::ifstream
+#include <utility>
 #include <vector>     // std::vector
 
 // Other libraries
@@ -123,8 +124,12 @@ TEST(SaveData, FreshImagePaddingAndBackup) {
   auto build = [&](uint32_t blocks) {
     return pfs::PfsCreateImage(dir.string(), blockSize, pfs::PFS_FORMAT_32_SIGNED, true, true, 2, std::vector<unsigned char>(16), blocks, image, &layout);
   };
-  ASSERT_TRUE(build(128));
-  EXPECT_EQ(layout.backup_block, 0u);
+  for (auto [blocks, expected] : std::vector<std::pair<uint32_t, uint64_t>>{{128, 79}, {200, 115}, {320, 175}, {321, 176}, {322, 176}, {330, 180}, {352, 191}, {688, 359}, {1024, 527}}) {
+    ASSERT_TRUE(build(blocks));
+    ASSERT_EQ(layout.backup_block, expected);
+    EXPECT_TRUE(std::equal(image.begin(), image.begin() + blockSize, image.begin() + expected * blockSize));
+    EXPECT_NE(image[25 * blockSize + expected / 8] & (0x80 >> (expected % 8)), 0);
+  }
   ASSERT_TRUE(build(96));
   ASSERT_EQ(layout.backup_block, 63u);
   ASSERT_LT(layout.used_block_count, 63u);
@@ -151,8 +156,32 @@ TEST(SaveData, FreshImagePaddingAndBackup) {
 
   // A file spanning block 63 must keep its data allocation.
   std::filesystem::remove(dir / "out");
-  std::filesystem::resize_file(dir / "data", 40 * blockSize);
+  {
+    std::ofstream file(dir / "data", std::ios::binary);
+    for (int i{1}; i <= 40; ++i) {
+      file << std::string(blockSize, static_cast<char>(i));
+    }
+  }
   ASSERT_TRUE(build(96));
-  ASSERT_GT(layout.used_block_count, 63u);
-  EXPECT_EQ(layout.backup_block, 0u);
+  ASSERT_EQ(layout.used_block_count, 73u);
+  ASSERT_EQ(layout.backup_block, 63u);
+  EXPECT_EQ(image[62 * blockSize], 32);
+  EXPECT_EQ(image[64 * blockSize], 33);
+  EXPECT_EQ(image[71 * blockSize], 40);
+  EXPECT_TRUE(std::equal(image.begin(), image.begin() + blockSize, image.begin() + 63 * blockSize));
+  ctx.image_data = MappedBuffer(std::move(image));
+  ctx.used_block_count = layout.used_block_count;
+  ASSERT_TRUE(Encrypt(ctx, dir.string(), (dir / "out").string()));
+  data = ctx.image_data.data();
+  EXPECT_TRUE(std::equal(data, data + blockSize, data + 63 * blockSize));
+  EXPECT_TRUE(std::all_of(data + 73 * blockSize, data + 96 * blockSize, zero));
+
+  // A full allocation needs an extra block, including in the SFO estimate.
+  std::filesystem::remove(dir / "out");
+  std::filesystem::resize_file(dir / "data", 64 * blockSize);
+  EXPECT_EQ(pfs::PfsEstimateImageBlocks(dir.string(), blockSize, pfs::PFS_FORMAT_32_SIGNED), 97u);
+  ASSERT_TRUE(build(96));
+  EXPECT_EQ(image.size(), 97 * blockSize);
+  EXPECT_EQ(layout.backup_block, 64u);
+  EXPECT_EQ(layout.used_block_count, 97u);
 }

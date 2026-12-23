@@ -2059,6 +2059,12 @@ uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicB
     s_Entries[0].children.push_back(2);
     s_Entries.push_back(std::move(s_BlkBitmap));
 
+    PfsNewEntry s_BadBlkBitmap{};
+    s_BadBlkBitmap.name = "badblk_bitmap";
+    s_BadBlkBitmap.ino = 3;
+    s_Entries[0].children.push_back(3);
+    s_Entries.push_back(std::move(s_BadBlkBitmap));
+
     PfsNewEntry s_InoBitmap;
     s_InoBitmap.name = "ino_bitmap";
     s_InoBitmap.is_dir = false;
@@ -2078,7 +2084,7 @@ uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicB
     s_Entries.push_back(std::move(s_BlockAddrTable));
   }
 
-  uint32_t s_NextIno{6}; // Start user inodes after system metadata (skip ino 3)
+  uint32_t s_NextIno{6}; // Start user inodes after system metadata
   if (!ScanDirectory(p_InputDir, p_InputDir, 1, 1, s_NextIno, s_Entries)) {
     LOG(ERROR) << "PfsEstimateImageBlocks: failed to scan input directory";
     return 0;
@@ -2126,8 +2132,9 @@ uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicB
   }
   s_TotalDataBlocks += s_IndirectBlocksNeeded;
 
-  // Total: 1 header block + inode blocks + data blocks.
-  return 1 + s_InodeBlockCount + s_TotalDataBlocks;
+  // Include the primary header, super-root indirect block and any backup.
+  const bool s_HasBackup{p_Format == PFS_FORMAT_32_SIGNED && p_BasicBlockSize == 0x8000};
+  return 2 + s_InodeBlockCount + s_TotalDataBlocks + s_HasBackup;
 }
 
 bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, PfsImageLayout *p_Layout) {
@@ -2287,7 +2294,7 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
   // physical block 1 and is referenced from indirect_blocks[0] in the header's
   // super_root_dinode. The inode table then starts at block 2.
   uint32_t s_Nbackup{1};
-  uint64_t s_FirstInodeBlock{1 + s_Nbackup}; // = 2
+  uint64_t s_FirstInodeBlock{2}; // Block 1 holds indirect pointers, independently of nbackup.
   uint64_t s_FirstDataBlock{s_FirstInodeBlock + s_InodeBlockCount};
 
   // --- Pre-size system metadata entries -------------------------------------
@@ -2466,7 +2473,7 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
     s_TotalDataBlocks += s_IndirectBlocksNeeded;
   }
 
-  // The PFS image layout (with nbackup = 1):
+  // Sequential layout before inserting the backup header:
   // Block 0:                                 Header block
   // Block 1:                                 Indirect block for super_root_dinode
   // Blocks 2 .. (1 + s_InodeBlockCount):     Inode table blocks
@@ -2540,13 +2547,37 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
     }
   }
 
-  // The observed 96-block save reserves block 63 for a plaintext header.
-  // Only reserve it in unused padding. Other geometries and explicit layouts
-  // need independent placement evidence.
-  constexpr uint64_t kBackupBlock{63};
-  const bool s_ReserveBackup{p_BlockLayout == nullptr && p_Format == PFS_FORMAT_32_SIGNED && p_BasicBlockSize == 0x8000 && s_TotalBlocks == 96 && s_UsedBlocks <= kBackupBlock};
+  // Signed-32 saves with 32 KiB blocks use ceil(total / 2) + 15.
+  uint64_t s_BackupBlock{0};
+  if (p_BlockLayout == nullptr && p_Format == PFS_FORMAT_32_SIGNED && p_BasicBlockSize == 0x8000) {
+    s_TotalBlocks = std::max(s_TotalBlocks, s_UsedBlocks + 1);
+    s_BackupBlock = (s_TotalBlocks + 1) / 2 + 15;
+    if (s_BackupBlock < s_FirstDataBlock) {
+      LOG(ERROR) << "PFS backup overlaps inode table";
+      return false;
+    }
+    if (s_UsedBlocks > s_BackupBlock) {
+      // Shift only the suffix. A file straddling the hole uses the existing
+      // non-contiguous writer and block address table machinery.
+      for (DataBlockAlloc &a : s_DataAllocs) {
+        if (a.first_block >= s_BackupBlock) {
+          ++a.first_block;
+        } else if (a.first_block + a.block_count > s_BackupBlock) {
+          for (uint64_t b{a.first_block}; b < a.first_block + a.block_count; ++b) {
+            a.explicit_data_blocks.push_back(b < s_BackupBlock ? b : b + 1);
+          }
+        }
+        for (uint64_t &b : a.indirect_blocks) {
+          if (b >= s_BackupBlock) {
+            ++b;
+          }
+        }
+      }
+      ++s_UsedBlocks;
+    }
+  }
   if (p_Layout != nullptr) {
-    *p_Layout = {s_UsedBlocks, s_ReserveBackup ? kBackupBlock : 0};
+    *p_Layout = {s_UsedBlocks, s_BackupBlock};
   }
 
   // --- Generate PFS system metadata content ---------------------------------
@@ -2569,8 +2600,8 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
       s_BlkBitmapData[i / 8] |= static_cast<unsigned char>(1u << (7 - (i % 8)));
     }
 
-    if (s_ReserveBackup) {
-      s_BlkBitmapData[kBackupBlock / 8] |= static_cast<unsigned char>(1u << (7 - (kBackupBlock % 8)));
+    if (s_BackupBlock != 0) {
+      s_BlkBitmapData[s_BackupBlock / 8] |= static_cast<unsigned char>(1u << (7 - (s_BackupBlock % 8)));
     }
 
     // badblk_bitmap: marks bad blocks. For a freshly-created save there are no
@@ -2783,7 +2814,7 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
     s_Header->super_root_dinode.sdi64.direct_blocks[i].block_no = s_FirstInodeBlock + i;
   }
   if (s_InodeBlockCount > PFS_DIRECT_BLOCK_MAX_COUNT) {
-    // The indirect block lives at block 1 (the nbackup block).
+    // The indirect block lives at block 1.
     s_Header->super_root_dinode.sdi64.indirect_blocks[0].block_no = 1;
 
     // Write the indirect block content: it contains pfs_sblock64 entries for
@@ -3108,12 +3139,18 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
 
     // Use the cached directory entry data from the size-computation pass.
     const std::vector<unsigned char> &s_DirData{s_Alloc->dir_data};
-    uint64_t s_DataOffset{s_Alloc->first_block * p_BasicBlockSize};
-    if (s_DataOffset + s_DirData.size() > s_ImageSize) {
-      LOG(ERROR) << "Directory data for inode " << e.ino << " exceeds image size";
-      return false;
+    for (size_t off{0}; off < s_DirData.size(); off += p_BasicBlockSize) {
+      const size_t index{off / p_BasicBlockSize};
+      if (!s_Alloc->explicit_data_blocks.empty() && index >= s_Alloc->explicit_data_blocks.size()) {
+        return false;
+      }
+      const uint64_t block{s_Alloc->explicit_data_blocks.empty() ? s_Alloc->first_block + index : s_Alloc->explicit_data_blocks[index]};
+      if (block >= s_TotalBlocks) {
+        LOG(ERROR) << "Directory data for inode " << e.ino << " exceeds image size";
+        return false;
+      }
+      std::memmove(p_ImageData.data() + block * p_BasicBlockSize, s_DirData.data() + off, std::min<size_t>(p_BasicBlockSize, s_DirData.size() - off));
     }
-    std::memmove(p_ImageData.data() + s_DataOffset, s_DirData.data(), s_DirData.size());
   }
 
   // --- Write file data into data blocks -------------------------------------
@@ -3198,8 +3235,8 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
   // --- header_hash is left zeroed; it will be computed by the signing step in save_data::Encrypt(). ---
 
   // Initialize the plaintext snapshot. Encrypt refreshes it after signing.
-  if (s_ReserveBackup) {
-    std::memmove(p_ImageData.data() + kBackupBlock * p_BasicBlockSize, p_ImageData.data(), p_BasicBlockSize);
+  if (s_BackupBlock != 0) {
+    std::memmove(p_ImageData.data() + s_BackupBlock * p_BasicBlockSize, p_ImageData.data(), p_BasicBlockSize);
   }
 
   LOG(INFO) << "PFS image created: " << s_ImageSize << " bytes, " << s_TotalBlocks << " blocks";

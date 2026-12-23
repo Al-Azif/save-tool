@@ -858,6 +858,9 @@ bool Encrypt(encrypt_context &p_EncCtx, const std::string &p_InputDir, const std
 
     std::vector<unsigned char> s_PlainBlock(s_Ctx.basic_block_size);
     for (uint64_t b{1}; b < s_EncryptEnd; ++b) {
+      if (b == p_EncCtx.backup_block) {
+        continue;
+      }
       const unsigned char *s_Src{p_EncCtx.image_data.data() + (b << s_Ctx.basic_block_size_shift)};
       std::memmove(s_PlainBlock.data(), s_Src, s_Ctx.basic_block_size);
       if (!pfs::PfsWriteBlocks(s_Ctx, b, s_PlainBlock.data(), 1)) {
@@ -866,7 +869,7 @@ bool Encrypt(encrypt_context &p_EncCtx, const std::string &p_InputDir, const std
       }
     }
     s_Header->mode |= PFS_MODE_ENCRYPTED_FLAG;
-    LOG(INFO) << "Encrypted " << (s_EncryptEnd - 1) << " blocks in-place";
+    LOG(INFO) << "Encrypted " << (s_EncryptEnd - 1 - (p_EncCtx.backup_block != 0 && p_EncCtx.backup_block < s_EncryptEnd)) << " blocks in-place";
   }
 
   if (!p_EncCtx.skip_pack) {
@@ -1108,10 +1111,10 @@ bool Encrypt(encrypt_context &p_EncCtx, const std::string &p_InputDir, const std
   }
 
   // A fresh save has no previous generation. Snapshot the complete finalized
-  // header block, including the auth code at its end, outside the XTS range.
+  // header block, including the auth code at its end, without applying XTS.
   if (p_EncCtx.backup_block != 0) {
     const uint64_t s_Backup{p_EncCtx.backup_block};
-    if (!s_ImageIsPlaintext || !p_EncCtx.used_block_count || s_Backup < p_EncCtx.used_block_count || s_Backup >= p_EncCtx.image_data.size() / s_Ctx.basic_block_size) {
+    if (!s_ImageIsPlaintext || !p_EncCtx.used_block_count || s_Ctx.basic_block_size < sizeof(pfs::pfs_header) || s_Backup >= p_EncCtx.image_data.size() / s_Ctx.basic_block_size || std::memcmp(p_EncCtx.image_data.data() + s_Backup * s_Ctx.basic_block_size, s_Header, 16) != 0) {
       LOG(ERROR) << "Invalid PFS backup block " << s_Backup;
       return false;
     }

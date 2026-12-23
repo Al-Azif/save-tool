@@ -856,7 +856,7 @@ uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicB
 
 /** Allocation details for finalizing a freshly built sequential image. */
 struct PfsImageLayout {
-  uint64_t used_block_count{0}; /**< End of the contiguous allocation, exclusive. */
+  uint64_t used_block_count{0}; /**< End of allocated data, exclusive. Skip backup_block inside this range. */
   uint64_t backup_block{0};     /**< Reserved header block, or zero if absent. */
 };
 
