@@ -1,16 +1,11 @@
 # GitHub Copilot Instructions for this Workspace
 
 ## Project Context
-This project is a save decrypter/encrypter for the Sony PlayStation 4. Build automation is handled via CMake. Security, reliability, and code quality are prioritized, with static analysis and linting tasks (Flawfinder, Cppcheck, PVS-Studio, clang-format) included in the development workflow.
+This project is a save decrypter/encrypter for the Sony PlayStation 4. Build automation is handled via CMake. Security, reliability, and code quality are prioritized, with static analysis and linting tasks (Flawfinder, Cppcheck, clang-format) included in the development workflow.
 
 ## Coding Standards and Style
 
 - **Language:** C++17. The C++17 standard is enforced in CMakeLists.txt with `CMAKE_CXX_EXTENSIONS OFF`, meaning strict ISO C++17 — no GNU or compiler-specific extensions.
-- **PVS-Studio header:** Every C++ file must begin with the two-line PVS-Studio comment before any other code:
-  ```c
-  // This is an open source non-commercial project. Dear PVS-Studio, please check it.
-  // PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
-  ```
 - **C file include grouping:** In C++ source files, group #include directives at the top of the file by category, in the following order: Self (this file's header), C (standard library and POSIX), C++ (if any), Other libraries (third-party), This Project's (other headers from this repo), and Banned (headers enforcing banned APIs). Each group should be separated by a blank line and include a comment header (e.g., `// C`, `// SDK`).
   - **Always keep all group comment headers**, even if a group has no includes. This makes it immediately obvious where new includes should be added. (See `sha256.c`, `fpkg.c`, etc. for examples.)
   - For each #include, add an inline comment listing, in strict case-insensitive alphabetical order, every function, constant, macro, or type from that header that is used by the C file. If a symbol is no longer used, remove it from the comment. Only include headers that directly define the symbols used; do not rely on transitive includes, as those may change. Every symbol listed should be fully qualified ex. `std::filesystem::exists` rather than `exists`. This ensures clarity and maintainability.
@@ -43,7 +38,6 @@ This project is a save decrypter/encrypter for the Sony PlayStation 4. Build aut
 - **Inline suppressions:** When suppressing static analysis warnings, always include an explanation:
   - Flawfinder: `// Flawfinder: ignore - <reason why this is safe>`
   - Cppcheck: `// cppcheck-suppress <checkName> - <reason why this is safe>`
-  - PVS-Studio: `// -V<number> - <reason why this is safe>`
   Suppressions without justification will not be accepted.
 - **Error Handling:** Defensive programming is encouraged. Always check return values, handle errors gracefully, and avoid undefined behavior.
 - **Security:** Avoid unsafe functions and patterns. Use static analysis tools regularly and address flagged issues promptly. Never use functions blacklisted by `external/banned/banned.h` (the Microsoft SDL banned API list — e.g. `strcpy`, `strcat`, `sprintf`, `gets`, `scanf`, and similar). `banned.h` is included as the last include in every `.cc` file precisely to enforce this at compile time; a build that introduces a banned function call will fail.

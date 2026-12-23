@@ -1,6 +1,3 @@
-// This is an open source non-commercial project. Dear PVS-Studio, please check it.
-// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
-
 /*
  * File: crypto.cc
  *
@@ -15,11 +12,12 @@
  *     abstraction for testability.
  *
  * Responsibilities:
- *     - RSA signature verification and encryption
+ *     - RSA signature signing/verification and encryption/decryption
  *     - AES-ECB/CBC/XTS/CBC-CTS encrypt and decrypt
  *     - SHA-256 hash computation
  *     - HMAC-SHA-1 and HMAC-SHA-256 computation
  *     - AES-CMAC computation
+ *     - Streaming (incremental) cipher/digest/MAC classes
  *     - Buffer overlap detection
  *
  * Notes:
@@ -35,20 +33,20 @@
 
 // C++
 #include <algorithm> // std::copy, std::max
+#include <atomic>    // std::atomic, std::memory_order_acquire, std::memory_order_relaxed, std::memory_order_release
 #include <cstddef>   // size_t
-#include <cstdint>   // int32_t, uint32_t, uint64_t
+#include <cstdint>   // int32_t, INT32_MAX, uint32_t, uint64_t
+#include <limits>    // std::numeric_limits
 #include <vector>    // std::vector
 
 // Other libraries
 #include <glog/logging.h>        // LOG
 #include <openssl/aes.h>         // AES_BLOCK_SIZE
 #include <openssl/bn.h>          // BN_bin2bn, BN_free, BN_new
-#include <openssl/evp.h>         // EVP_CIPHER_CTX_free, EVP_CIPHER_CTX_new, EVP_DecryptFinal_ex, EVP_DecryptInit_ex, EVP_DecryptUpdate, EVP_DigestFinal_ex, EVP_DigestInit_ex, EVP_DigestUpdate, EVP_DigestVerifyFinal, EVP_DigestVerifyInit, EVP_DigestVerifyUpdate, EVP_EncryptFinal_ex, EVP_EncryptInit_ex, EVP_EncryptUpdate, EVP_MAC_CTX_free, EVP_MAC_CTX_new, EVP_MAC_fetch, EVP_MAC_final, EVP_MAC_free, EVP_MAC_init, EVP_MAC_update, EVP_MD_CTX_free, EVP_MD_CTX_new, EVP_PKEY_CTX_free, EVP_PKEY_CTX_new, EVP_PKEY_CTX_new_from_name, EVP_PKEY_CTX_set_rsa_padding, EVP_PKEY_KEYPAIR, EVP_PKEY_encrypt, EVP_PKEY_encrypt_init, EVP_PKEY_free, EVP_PKEY_fromdata, EVP_PKEY_fromdata_init, EVP_PKEY_new, EVP_aes_128_cbc, EVP_aes_128_ecb, EVP_aes_128_xts, EVP_aes_192_cbc, EVP_aes_192_ecb, EVP_aes_256_cbc, EVP_aes_256_ecb, EVP_aes_256_xts, EVP_sha256, OSSL_PARAM_construct_end, OSSL_PARAM_construct_utf8_string
+#include <openssl/evp.h>         // EVP_CIPHER_CTX_free, EVP_CIPHER_CTX_new, EVP_DecryptFinal_ex, EVP_DecryptInit_ex, EVP_DecryptUpdate, EVP_DigestFinal_ex, EVP_DigestInit_ex, EVP_DigestSignFinal, EVP_DigestSignInit, EVP_DigestSignUpdate, EVP_DigestUpdate, EVP_DigestVerifyFinal, EVP_DigestVerifyInit, EVP_DigestVerifyUpdate, EVP_EncryptFinal_ex, EVP_EncryptInit_ex, EVP_EncryptUpdate, EVP_MAC_CTX_free, EVP_MAC_CTX_new, EVP_MAC_fetch, EVP_MAC_final, EVP_MAC_free, EVP_MAC_init, EVP_MAC_update, EVP_MD_CTX_free, EVP_MD_CTX_new, EVP_PKEY_CTX_free, EVP_PKEY_CTX_new, EVP_PKEY_CTX_new_from_name, EVP_PKEY_CTX_set_rsa_padding, EVP_PKEY_KEYPAIR, EVP_PKEY_decrypt, EVP_PKEY_decrypt_init, EVP_PKEY_encrypt, EVP_PKEY_encrypt_init, EVP_PKEY_free, EVP_PKEY_fromdata, EVP_PKEY_fromdata_init, EVP_PKEY_get_bits, EVP_PKEY_new, EVP_aes_128_cbc, EVP_aes_128_ecb, EVP_aes_128_xts, EVP_aes_192_cbc, EVP_aes_192_ecb, EVP_aes_256_cbc, EVP_aes_256_ecb, EVP_aes_256_xts, EVP_sha256, OSSL_PARAM_construct_end, OSSL_PARAM_construct_utf8_string
 #include <openssl/param_build.h> // OSSL_PARAM_BLD_free, OSSL_PARAM_BLD_new, OSSL_PARAM_BLD_push_BN, OSSL_PARAM_BLD_to_param, OSSL_PARAM_free
 #include <openssl/rsa.h>         // RSA_NO_PADDING, RSA_PKCS1_OAEP_PADDING, RSA_PKCS1_PADDING
 #include <openssl/sha.h>         // SHA_DIGEST_LENGTH, SHA256_DIGEST_LENGTH
-
-// This Project's
 
 // Banned
 #include "../external/banned/banned.h"
@@ -63,82 +61,318 @@
 // `SetOpenSsl` to simulate failures.
 
 // Concrete production implementation.
-static OpenSslApi *g_OpenSsl{nullptr};
+static std::atomic<OpenSslApi *> g_OpenSsl{nullptr};
 
 OpenSslApi *GetOpenSsl() {
-  if (g_OpenSsl == nullptr) {
-    static RealOpenSsl s_Real;
-    g_OpenSsl = &s_Real;
+  OpenSslApi *s_Api{g_OpenSsl.load(std::memory_order_acquire)};
+  if (s_Api == nullptr) {
+    static RealOpenSsl s_Real; // magic-static; initialised exactly once, thread-safe by C++11
+    OpenSslApi *s_Expected{nullptr};
+    g_OpenSsl.compare_exchange_strong(s_Expected, &s_Real, std::memory_order_release, std::memory_order_relaxed);
+    s_Api = g_OpenSsl.load(std::memory_order_acquire);
   }
-  return g_OpenSsl;
+  return s_Api;
 }
 
 void SetOpenSsl(OpenSslApi *p_Api) {
-  if (p_Api != nullptr) {
-    g_OpenSsl = p_Api;
-  } else {
-    // Reset to real implementation
-    g_OpenSsl = nullptr;
-  }
+  g_OpenSsl.store(p_Api, std::memory_order_release);
 }
 
 // ============================================================================
 // Internal helpers
 // ============================================================================
 
-/*
- * @brief Rounds @p x up to the nearest multiple of @p align.
- *
- * Uses bitwise masking, so @p align **must** be a power of two. This is always
- * the case in practice (AES_BLOCK_SIZE == 16). The `std::max` clamp ensures
- * the result is never less than @p align, which avoids a degenerate zero
- * result when @p x is zero.
- */
-template <typename I>
-inline I align_up(I x, I align) {
-  I y{std::max(x, align)};
-  return (y + (align - 1)) & ~(align - 1);
-}
-
-/*
- * @brief Rounds @p x down to the nearest multiple of @p align.
- *
- * Same power-of-two requirement as align_up().
- */
-template <typename I>
-inline I align_down(I x, I align) {
-  I y{std::max(x, align)};
-  return y & ~(align - 1);
-}
-
-/*
- * @brief Returns true if a read-only input buffer overlaps a vector's storage.
- *
- * Overlap detection is done with a simple range check:
- *   [in, in + inLen) ∩ [out.data(), out.data() + out.size()) ≠ ∅
- *
- * Called both *before* the vector is modified (catching the case where the
- * caller passed a pointer into the vector's existing storage) and *after*
- * resizing (catching the rare case where the allocator hands back a block that
- * overlaps the input).
- *
- * @param p_In
- *     Pointer to the read-only input buffer.
- * @param p_InLen
- *     Length of the input buffer in bytes.
- * @param p_Out
- *     The output vector whose backing storage is tested.
- * @return true if the ranges overlap.
- */
 static bool BuffersOverlap(const unsigned char *p_In, size_t p_InLen, const std::vector<unsigned char> &p_Out) {
   return p_In != nullptr && !p_Out.empty() && p_In < p_Out.data() + p_Out.size() && p_In + p_InLen > p_Out.data();
+}
+
+/*
+ * @brief Rounds @p p_X up to the nearest multiple of @p p_Align.
+ *
+ * Uses bitwise masking, so @p p_Align **must** be a power of two. This is
+ * always the case in practice (AES_BLOCK_SIZE == 16). The `std::max` clamp
+ * ensures the result is never less than @p p_Align, which avoids a degenerate
+ * zero result when @p p_X is zero.
+ */
+template <typename I>
+inline I AlignUp(I p_X, I p_Align) {
+  I s_Y{std::max(p_X, p_Align)};
+  return (s_Y + (p_Align - 1)) & ~(p_Align - 1);
+}
+
+/*
+ * @brief Rounds @p p_X down to the nearest multiple of @p p_Align.
+ *
+ * Same power-of-two requirement as AlignUp().
+ */
+template <typename I>
+inline I AlignDown(I p_X, I p_Align) {
+  I s_Y{std::max(p_X, p_Align)};
+  return s_Y & ~(p_Align - 1);
 }
 
 // ============================================================================
 // RSA operations
 // ============================================================================
 
-// TODO: RsaPkcs1V15Sign
+/*
+ * @brief Produces an RSA PKCS#1 v1.5 signature over @p p_Input.
+ *
+ * Key construction follows the same OSSL_PARAM_BLD flow as
+ * RsaPkcs1V15Verify(), except that the private exponent (d) is pushed as a
+ * real BIGNUM instead of nullptr so that the resulting EVP_PKEY can perform
+ * private-key operations.
+ *
+ * Signing uses the digest-less (raw) EVP_DigestSign* path: passing nullptr
+ * for the digest tells OpenSSL to treat @p p_Input as the exact payload to be
+ * wrapped in a PKCS#1 v1.5 block. This is the inverse of RsaPkcs1V15Verify(),
+ * so the caller is responsible for hashing the data beforehand if needed.
+ *
+ * The output vector is pre-allocated to @p p_OutputLen bytes (normally the
+ * modulus size). After EVP_DigestSignFinal writes the signature, the vector
+ * is resized to the actual signature length.
+ *
+ * @param p_Modulus
+ *     Raw big-endian modulus bytes (n).
+ * @param p_ModulusLen
+ *     Length of the modulus in bytes.
+ * @param p_PublicExponent
+ *     Raw big-endian public exponent bytes (e).
+ * @param p_PublicExponentLen
+ *     Length of the public exponent in bytes.
+ * @param p_PrivateExponent
+ *     Raw big-endian private exponent bytes (d).
+ * @param p_PrivateExponentLen
+ *     Length of the private exponent in bytes.
+ * @param p_Input
+ *     Data to sign.
+ * @param p_InputLen
+ *     Length of the data to sign.
+ * @param p_Output
+ *     [out] Receives the signature.
+ * @param p_OutputLen
+ *     Expected signature length (normally the modulus size).
+ * @return true on success.
+ */
+bool RsaPkcs1V15Sign(const unsigned char *p_Modulus, size_t p_ModulusLen, const unsigned char *p_PublicExponent, size_t p_PublicExponentLen, const unsigned char *p_PrivateExponent, size_t p_PrivateExponentLen, const unsigned char *p_Input, size_t p_InputLen, std::vector<unsigned char> &p_Output, size_t p_OutputLen) {
+  // --- Argument validation --------------------------------------------------
+  // All arguments are validated individually so that the log output pinpoints
+  // exactly which parameter is wrong.
+  bool s_ArgError{false};
+
+  if (p_Modulus == nullptr) {
+    LOG(ERROR) << "Modulus data is NULL";
+    s_ArgError = true;
+  }
+  if (p_ModulusLen == 0) {
+    LOG(ERROR) << "Modulus length is zero";
+    s_ArgError = true;
+  }
+  if (p_PublicExponent == nullptr) {
+    LOG(ERROR) << "Public Exponent data is NULL";
+    s_ArgError = true;
+  }
+  if (p_PublicExponentLen == 0) {
+    LOG(ERROR) << "Public Exponent length is zero";
+    s_ArgError = true;
+  }
+  if (p_PrivateExponent == nullptr) {
+    LOG(ERROR) << "Private Exponent data is NULL";
+    s_ArgError = true;
+  }
+  if (p_PrivateExponentLen == 0) {
+    LOG(ERROR) << "Private Exponent length is zero";
+    s_ArgError = true;
+  }
+  if (p_Input == nullptr) {
+    LOG(ERROR) << "Input data is NULL";
+    s_ArgError = true;
+  }
+  if (p_InputLen == 0) {
+    LOG(ERROR) << "Input length is zero";
+    s_ArgError = true;
+  }
+  if (p_OutputLen == 0) {
+    LOG(ERROR) << "Output length is zero";
+    s_ArgError = true;
+  }
+  // Pre-resize overlap check (input may alias existing vector storage).
+  if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
+    LOG(ERROR) << "Input and output buffers overlap";
+    return false;
+  }
+
+  // Clear any existing vector contents before the early return on argument
+  // error; capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
+
+  if (s_ArgError) {
+    return false;
+  }
+
+  // --- Resource allocation --------------------------------------------------
+  EVP_PKEY_CTX *s_Ctx{nullptr};
+  EVP_MD_CTX *s_MdCtx{GetOpenSsl()->EvpMdCtxNew()};
+  EVP_PKEY *s_Pkey{GetOpenSsl()->EvpPkeyNew()};
+  BIGNUM *s_BnModulus{GetOpenSsl()->BnNew()};
+  BIGNUM *s_BnPublicExponent{GetOpenSsl()->BnNew()};
+  BIGNUM *s_BnPrivateExponent{GetOpenSsl()->BnNew()};
+  OSSL_PARAM_BLD *s_ParamsBuild{GetOpenSsl()->OsslParamBldNew()};
+  OSSL_PARAM *s_Params{nullptr};
+  size_t s_SignatureLen{p_OutputLen};
+  p_Output.resize(p_OutputLen, '\0');
+  // Post-resize overlap check: the allocator may have returned a block that
+  // now overlaps the input pointer.
+  if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
+    LOG(ERROR) << "Input and output buffers overlap";
+    return false;
+  }
+
+  if (s_MdCtx == nullptr) {
+    LOG(ERROR) << "EVP_MD_CTX_new";
+    goto fail;
+  }
+  if (s_Pkey == nullptr) {
+    LOG(ERROR) << "EVP_PKEY_new";
+    goto fail;
+  }
+  if (s_BnModulus == nullptr) {
+    LOG(ERROR) << "BN_new";
+    goto fail;
+  }
+  if (s_BnPublicExponent == nullptr) {
+    LOG(ERROR) << "BN_new";
+    goto fail;
+  }
+  if (s_BnPrivateExponent == nullptr) {
+    LOG(ERROR) << "BN_new";
+    goto fail;
+  }
+  if (s_ParamsBuild == nullptr) {
+    LOG(ERROR) << "OSSL_PARAM_BLD_new";
+    goto fail;
+  }
+
+  // --- Convert raw bytes -> BIGNUMs -----------------------------------------
+  if (GetOpenSsl()->BnBin2bn(p_Modulus, static_cast<int>(p_ModulusLen), s_BnModulus) == nullptr) {
+    LOG(ERROR) << "BN_bin2bn failed for modulus";
+    goto fail;
+  }
+  if (GetOpenSsl()->BnBin2bn(p_PublicExponent, static_cast<int>(p_PublicExponentLen), s_BnPublicExponent) == nullptr) {
+    LOG(ERROR) << "BN_bin2bn failed for public exponent";
+    goto fail;
+  }
+  if (GetOpenSsl()->BnBin2bn(p_PrivateExponent, static_cast<int>(p_PrivateExponentLen), s_BnPrivateExponent) == nullptr) {
+    LOG(ERROR) << "BN_bin2bn failed for private exponent";
+    goto fail;
+  }
+
+  // --- Build OSSL_PARAM array for the RSA key -------------------------------
+  if (GetOpenSsl()->OsslParamBldPushBn(s_ParamsBuild, "n", s_BnModulus) != 1) {
+    LOG(ERROR) << "OSSL_PARAM_BLD_push_BN";
+    goto fail;
+  }
+  if (GetOpenSsl()->OsslParamBldPushBn(s_ParamsBuild, "e", s_BnPublicExponent) != 1) {
+    LOG(ERROR) << "OSSL_PARAM_BLD_push_BN";
+    goto fail;
+  }
+  if (GetOpenSsl()->OsslParamBldPushBn(s_ParamsBuild, "d", s_BnPrivateExponent) != 1) {
+    LOG(ERROR) << "OSSL_PARAM_BLD_push_BN";
+    goto fail;
+  }
+  s_Params = GetOpenSsl()->OsslParamBldToParam(s_ParamsBuild);
+  if (s_Params == nullptr) {
+    LOG(ERROR) << "OSSL_PARAM_BLD_to_param";
+    goto fail;
+  }
+
+  // BIGNUMs and the builder are no longer needed - the data has been copied
+  // into the OSSL_PARAM array.
+  OSSL_PARAM_BLD_free(s_ParamsBuild);
+  s_ParamsBuild = nullptr;
+  BN_free(s_BnModulus);
+  s_BnModulus = nullptr;
+  BN_free(s_BnPublicExponent);
+  s_BnPublicExponent = nullptr;
+  BN_free(s_BnPrivateExponent);
+  s_BnPrivateExponent = nullptr;
+
+  // --- Construct the EVP_PKEY from the OSSL_PARAM array ---------------------
+  s_Ctx = GetOpenSsl()->EvpPkeyCtxNewFromName(nullptr, "RSA", nullptr);
+
+  if (GetOpenSsl()->EvpPkeyFromdataInit(s_Ctx) != 1) {
+    LOG(ERROR) << "EVP_PKEY_fromdata_init";
+    goto fail;
+  }
+
+  if (GetOpenSsl()->EvpPkeyFromdata(s_Ctx, &s_Pkey, EVP_PKEY_KEYPAIR, s_Params) != 1) {
+    LOG(ERROR) << "EVP_PKEY_fromdata";
+    goto fail;
+  }
+
+  OSSL_PARAM_free(s_Params);
+  s_Params = nullptr;
+
+  // --- Produce the signature ------------------------------------------------
+  // Passing nullptr for the digest tells OpenSSL to perform a raw (digest-
+  // less) signature - the caller is responsible for hashing the data
+  // beforehand if needed.
+  if (GetOpenSsl()->EvpDigestSignInit(s_MdCtx, nullptr, nullptr, nullptr, s_Pkey) != 1) {
+    LOG(ERROR) << "EVP_DigestSignInit";
+    goto fail;
+  }
+
+  if (GetOpenSsl()->EvpDigestSignUpdate(s_MdCtx, p_Input, p_InputLen) != 1) {
+    LOG(ERROR) << "EVP_DigestSignUpdate";
+    goto fail;
+  }
+
+  if (GetOpenSsl()->EvpDigestSignFinal(s_MdCtx, p_Output.data(), &s_SignatureLen) != 1) {
+    LOG(ERROR) << "EVP_DigestSignFinal";
+    goto fail;
+  }
+
+  // --- Success cleanup ------------------------------------------------------
+  EVP_MD_CTX_free(s_MdCtx);
+  s_MdCtx = nullptr;
+  EVP_PKEY_CTX_free(s_Ctx);
+  s_Ctx = nullptr;
+  EVP_PKEY_free(s_Pkey);
+  s_Pkey = nullptr;
+
+  // Trim the output vector to the actual signature length.
+  p_Output.resize(s_SignatureLen);
+
+  return true;
+
+fail:
+  // --- Failure cleanup ------------------------------------------------------
+  std::vector<unsigned char>().swap(p_Output);
+
+  BN_free(s_BnModulus);
+  s_BnModulus = nullptr;
+  BN_free(s_BnPublicExponent);
+  s_BnPublicExponent = nullptr;
+  BN_free(s_BnPrivateExponent);
+  s_BnPrivateExponent = nullptr;
+
+  EVP_MD_CTX_free(s_MdCtx);
+  s_MdCtx = nullptr;
+  EVP_PKEY_CTX_free(s_Ctx);
+  s_Ctx = nullptr;
+
+  EVP_PKEY_free(s_Pkey);
+  s_Pkey = nullptr;
+  OSSL_PARAM_free(s_Params);
+  s_Params = nullptr;
+
+  if (s_ParamsBuild != nullptr) {
+    OSSL_PARAM_BLD_free(s_ParamsBuild);
+    s_ParamsBuild = nullptr;
+  }
+
+  return false;
+}
 
 /*
  * @brief Verifies an RSA PKCS#1 v1.5 signature over @p p_Input.
@@ -317,6 +551,7 @@ bool RsaPkcs1V15Verify(const unsigned char *p_Modulus, size_t p_ModulusLen, cons
   }
 
   // --- Success cleanup ------------------------------------------------------
+  OSSL_PARAM_free(s_Params);
   EVP_MD_CTX_free(s_MdCtx);
   s_MdCtx = nullptr;
   EVP_PKEY_CTX_free(s_Ctx);
@@ -341,7 +576,7 @@ fail:
   EVP_PKEY_free(s_Pkey);
   s_Pkey = nullptr;
   OSSL_PARAM_free(s_Params);
-  s_Params = nullptr;
+  OSSL_PARAM_BLD_free(s_ParamsBuild);
 
   return false;
 }
@@ -425,9 +660,9 @@ bool RsaPublicEncrypt(const unsigned char *p_Modulus, size_t p_ModulusLen, const
     return false;
   }
 
-  // Release any existing vector contents before the early return on argument
-  // error.
-  std::vector<unsigned char>().swap(p_Output);
+  // Clear any existing vector contents before the early return on argument
+  // error; capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return false;
@@ -522,7 +757,7 @@ bool RsaPublicEncrypt(const unsigned char *p_Modulus, size_t p_ModulusLen, const
   // modes (PKCS#1, OAEP) accept shorter inputs, so the check is skipped for
   // those. EVP_PKEY_get_bits returns -1 on error.
   if (p_Padding == RSA_NO_PADDING) {
-    const int s_KeyBits{EVP_PKEY_get_bits(s_Pkey)};
+    const int s_KeyBits{GetOpenSsl()->EvpPkeyGetBits(s_Pkey)};
     if (s_KeyBits <= 0) {
       LOG(ERROR) << "EVP_PKEY_get_bits";
       goto fail;
@@ -541,17 +776,17 @@ bool RsaPublicEncrypt(const unsigned char *p_Modulus, size_t p_ModulusLen, const
     goto fail;
   }
 
-  if (EVP_PKEY_encrypt_init(s_EncCtx) != 1) {
+  if (GetOpenSsl()->EvpPkeyEncryptInit(s_EncCtx) != 1) {
     LOG(ERROR) << "EVP_PKEY_encrypt_init";
     goto fail;
   }
 
-  if (EVP_PKEY_CTX_set_rsa_padding(s_EncCtx, p_Padding) != 1) {
+  if (GetOpenSsl()->EvpPkeyCtxSetRsaPadding(s_EncCtx, p_Padding) != 1) {
     LOG(ERROR) << "EVP_PKEY_CTX_set_rsa_padding";
     goto fail;
   }
 
-  if (EVP_PKEY_encrypt(s_EncCtx, p_Output.data(), &p_OutputLen, p_Input, p_InputLen) != 1) {
+  if (GetOpenSsl()->EvpPkeyEncrypt(s_EncCtx, p_Output.data(), &p_OutputLen, p_Input, p_InputLen) != 1) {
     LOG(ERROR) << "EVP_PKEY_encrypt";
     goto fail;
   }
@@ -597,7 +832,282 @@ fail:
   return false;
 }
 
-// TODO: RsaPrivateDecrypt
+/*
+ * @brief Decrypts data with an RSA private key.
+ *
+ * Key construction follows the same OSSL_PARAM_BLD flow as
+ * RsaPublicEncrypt(), except that the private exponent (d) is pushed as a
+ * real BIGNUM instead of nullptr so that the resulting EVP_PKEY can perform
+ * private-key operations.
+ * The caller selects the padding mode:
+ *   - RSA_PKCS1_PADDING      - PKCS#1 v1.5.
+ *   - RSA_NO_PADDING         - Raw RSA (input must be exactly key-size).
+ *   - RSA_PKCS1_OAEP_PADDING - OAEP.
+ *
+ * The output vector is pre-allocated to @p p_OutputLen bytes (normally the
+ * modulus size). After EVP_PKEY_decrypt writes the plaintext, the vector is
+ * resized to the actual plaintext length.
+ *
+ * @param p_Modulus
+ *     Raw big-endian modulus (n).
+ * @param p_ModulusLen
+ *     Length of the modulus.
+ * @param p_PublicExponent
+ *     Raw big-endian public exponent (e).
+ * @param p_PublicExponentLen
+ *     Length of the public exponent.
+ * @param p_PrivateExponent
+ *     Raw big-endian private exponent (d).
+ * @param p_PrivateExponentLen
+ *     Length of the private exponent.
+ * @param p_Input
+ *     Ciphertext to decrypt.
+ * @param p_InputLen
+ *     Length of ciphertext.
+ * @param p_Output
+ *     [out] Receives the plaintext.
+ * @param p_OutputLen
+ *     Expected plaintext buffer length (usually key-size).
+ * @param p_Padding
+ *     RSA padding mode (RSA_PKCS1_PADDING, etc.).
+ * @return true on success.
+ */
+bool RsaPrivateDecrypt(const unsigned char *p_Modulus, size_t p_ModulusLen, const unsigned char *p_PublicExponent, size_t p_PublicExponentLen, const unsigned char *p_PrivateExponent, size_t p_PrivateExponentLen, const unsigned char *p_Input, size_t p_InputLen, std::vector<unsigned char> &p_Output, size_t p_OutputLen, int32_t p_Padding) {
+  bool s_ArgError{false};
+
+  if (p_Modulus == nullptr) {
+    LOG(ERROR) << "Modulus data is NULL";
+    s_ArgError = true;
+  }
+  if (p_ModulusLen == 0) {
+    LOG(ERROR) << "Modulus length is zero";
+    s_ArgError = true;
+  }
+  if (p_PublicExponent == nullptr) {
+    LOG(ERROR) << "Public Exponent data is NULL";
+    s_ArgError = true;
+  }
+  if (p_PublicExponentLen == 0) {
+    LOG(ERROR) << "Public Exponent length is zero";
+    s_ArgError = true;
+  }
+  if (p_PrivateExponent == nullptr) {
+    LOG(ERROR) << "Private Exponent data is NULL";
+    s_ArgError = true;
+  }
+  if (p_PrivateExponentLen == 0) {
+    LOG(ERROR) << "Private Exponent length is zero";
+    s_ArgError = true;
+  }
+  if (p_Input == nullptr) {
+    LOG(ERROR) << "Input data is NULL";
+    s_ArgError = true;
+  }
+  if (p_InputLen == 0) {
+    LOG(ERROR) << "Input length is zero";
+    s_ArgError = true;
+  }
+  if (p_OutputLen == 0) {
+    LOG(ERROR) << "Output length is zero";
+    s_ArgError = true;
+  }
+  // Only the three padding modes relevant to decryption are accepted. Other
+  // padding modes (X9.31, PSS, TLS) are signature-only and would cause
+  // EVP_PKEY_decrypt to fail.
+  if (p_Padding != RSA_PKCS1_PADDING && p_Padding != RSA_NO_PADDING && p_Padding != RSA_PKCS1_OAEP_PADDING) {
+    LOG(ERROR) << "Invalid padding option";
+    s_ArgError = true;
+  }
+  // Pre-resize overlap check (input may alias existing vector storage).
+  if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
+    LOG(ERROR) << "Input and output buffers overlap";
+    return false;
+  }
+
+  // Clear any existing vector contents before the early return on argument
+  // error; capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
+
+  if (s_ArgError) {
+    return false;
+  }
+
+  // --- Resource allocation --------------------------------------------------
+  EVP_PKEY_CTX *s_Ctx{nullptr};
+  EVP_PKEY_CTX *s_DecCtx{nullptr};
+  EVP_PKEY *s_Pkey{GetOpenSsl()->EvpPkeyNew()};
+  BIGNUM *s_BnModulus{GetOpenSsl()->BnNew()};
+  BIGNUM *s_BnPublicExponent{GetOpenSsl()->BnNew()};
+  BIGNUM *s_BnPrivateExponent{GetOpenSsl()->BnNew()};
+  OSSL_PARAM_BLD *s_ParamsBuild{GetOpenSsl()->OsslParamBldNew()};
+  OSSL_PARAM *s_Params{nullptr};
+  p_Output.resize(p_OutputLen, '\0');
+  // Post-resize overlap check: the allocator may have returned a block that
+  // now overlaps the input pointer.
+  if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
+    LOG(ERROR) << "Input and output buffers overlap";
+    return false;
+  }
+
+  if (s_Pkey == nullptr) {
+    LOG(ERROR) << "EVP_PKEY_new";
+    goto fail;
+  }
+  if (s_BnModulus == nullptr) {
+    LOG(ERROR) << "BN_new";
+    goto fail;
+  }
+  if (s_BnPublicExponent == nullptr) {
+    LOG(ERROR) << "BN_new";
+    goto fail;
+  }
+  if (s_BnPrivateExponent == nullptr) {
+    LOG(ERROR) << "BN_new";
+    goto fail;
+  }
+  if (s_ParamsBuild == nullptr) {
+    LOG(ERROR) << "OSSL_PARAM_BLD_new";
+    goto fail;
+  }
+
+  // --- Convert raw bytes -> BIGNUMs -----------------------------------------
+  if (GetOpenSsl()->BnBin2bn(p_Modulus, static_cast<int>(p_ModulusLen), s_BnModulus) == nullptr) {
+    LOG(ERROR) << "BN_bin2bn failed for modulus";
+    goto fail;
+  }
+  if (GetOpenSsl()->BnBin2bn(p_PublicExponent, static_cast<int>(p_PublicExponentLen), s_BnPublicExponent) == nullptr) {
+    LOG(ERROR) << "BN_bin2bn failed for public exponent";
+    goto fail;
+  }
+  if (GetOpenSsl()->BnBin2bn(p_PrivateExponent, static_cast<int>(p_PrivateExponentLen), s_BnPrivateExponent) == nullptr) {
+    LOG(ERROR) << "BN_bin2bn failed for private exponent";
+    goto fail;
+  }
+
+  // --- Build OSSL_PARAM array -----------------------------------------------
+  if (GetOpenSsl()->OsslParamBldPushBn(s_ParamsBuild, "n", s_BnModulus) != 1) {
+    LOG(ERROR) << "OSSL_PARAM_BLD_push_BN";
+    goto fail;
+  }
+  if (GetOpenSsl()->OsslParamBldPushBn(s_ParamsBuild, "e", s_BnPublicExponent) != 1) {
+    LOG(ERROR) << "OSSL_PARAM_BLD_push_BN";
+    goto fail;
+  }
+  if (GetOpenSsl()->OsslParamBldPushBn(s_ParamsBuild, "d", s_BnPrivateExponent) != 1) {
+    LOG(ERROR) << "OSSL_PARAM_BLD_push_BN";
+    goto fail;
+  }
+  s_Params = GetOpenSsl()->OsslParamBldToParam(s_ParamsBuild);
+  if (s_Params == nullptr) {
+    LOG(ERROR) << "OSSL_PARAM_BLD_to_param";
+    goto fail;
+  }
+
+  OSSL_PARAM_BLD_free(s_ParamsBuild);
+  s_ParamsBuild = nullptr;
+  BN_free(s_BnModulus);
+  s_BnModulus = nullptr;
+  BN_free(s_BnPublicExponent);
+  s_BnPublicExponent = nullptr;
+  BN_free(s_BnPrivateExponent);
+  s_BnPrivateExponent = nullptr;
+
+  // --- Construct the EVP_PKEY -----------------------------------------------
+  s_Ctx = GetOpenSsl()->EvpPkeyCtxNewFromName(nullptr, "RSA", nullptr);
+
+  if (GetOpenSsl()->EvpPkeyFromdataInit(s_Ctx) != 1) {
+    LOG(ERROR) << "EVP_PKEY_fromdata_init";
+    goto fail;
+  }
+
+  if (GetOpenSsl()->EvpPkeyFromdata(s_Ctx, &s_Pkey, EVP_PKEY_KEYPAIR, s_Params) != 1) {
+    LOG(ERROR) << "EVP_PKEY_fromdata";
+    goto fail;
+  }
+
+  OSSL_PARAM_free(s_Params);
+  s_Params = nullptr;
+
+  // For RSA_NO_PADDING the input must be exactly the key size in bytes. Padded
+  // modes (PKCS#1, OAEP) accept shorter inputs, so the check is skipped for
+  // those. EVP_PKEY_get_bits returns -1 on error.
+  if (p_Padding == RSA_NO_PADDING) {
+    const int s_KeyBits{GetOpenSsl()->EvpPkeyGetBits(s_Pkey)};
+    if (s_KeyBits <= 0) {
+      LOG(ERROR) << "EVP_PKEY_get_bits";
+      goto fail;
+    }
+    const size_t s_KeyBytes{(static_cast<size_t>(s_KeyBits) + 7) / 8};
+    if (s_KeyBytes != p_InputLen) {
+      LOG(ERROR) << "Input length does not match RSA key size";
+      goto fail;
+    }
+  }
+
+  // --- Perform the decryption -----------------------------------------------
+  s_DecCtx = GetOpenSsl()->EvpPkeyCtxNew(s_Pkey, nullptr);
+  if (s_DecCtx == nullptr) {
+    LOG(ERROR) << "EVP_PKEY_CTX_new";
+    goto fail;
+  }
+
+  if (GetOpenSsl()->EvpPkeyDecryptInit(s_DecCtx) != 1) {
+    LOG(ERROR) << "EVP_PKEY_decrypt_init";
+    goto fail;
+  }
+
+  if (GetOpenSsl()->EvpPkeyCtxSetRsaPadding(s_DecCtx, p_Padding) != 1) {
+    LOG(ERROR) << "EVP_PKEY_CTX_set_rsa_padding";
+    goto fail;
+  }
+
+  if (GetOpenSsl()->EvpPkeyDecrypt(s_DecCtx, p_Output.data(), &p_OutputLen, p_Input, p_InputLen) != 1) {
+    LOG(ERROR) << "EVP_PKEY_decrypt";
+    goto fail;
+  }
+
+  // --- Success cleanup ------------------------------------------------------
+  EVP_PKEY_CTX_free(s_DecCtx);
+  s_DecCtx = nullptr;
+  EVP_PKEY_CTX_free(s_Ctx);
+  s_Ctx = nullptr;
+  EVP_PKEY_free(s_Pkey);
+  s_Pkey = nullptr;
+
+  // Trim the output vector to the actual plaintext length.
+  p_Output.resize(p_OutputLen);
+
+  return true;
+
+fail:
+  // --- Failure cleanup ------------------------------------------------------
+  std::vector<unsigned char>().swap(p_Output);
+
+  OSSL_PARAM_free(s_Params);
+  s_Params = nullptr;
+
+  BN_free(s_BnModulus);
+  s_BnModulus = nullptr;
+  BN_free(s_BnPublicExponent);
+  s_BnPublicExponent = nullptr;
+  BN_free(s_BnPrivateExponent);
+  s_BnPrivateExponent = nullptr;
+
+  EVP_PKEY_CTX_free(s_DecCtx);
+  s_DecCtx = nullptr;
+  EVP_PKEY_CTX_free(s_Ctx);
+  s_Ctx = nullptr;
+
+  EVP_PKEY_free(s_Pkey);
+  s_Pkey = nullptr;
+
+  if (s_ParamsBuild != nullptr) {
+    OSSL_PARAM_BLD_free(s_ParamsBuild);
+    s_ParamsBuild = nullptr;
+  }
+
+  return false;
+}
 
 // ============================================================================
 // AES-ECB
@@ -656,7 +1166,8 @@ size_t AesEncryptEcb(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
     return 0;
   }
 
-  std::vector<unsigned char>().swap(p_Output);
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return 0;
@@ -669,7 +1180,7 @@ size_t AesEncryptEcb(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
   // ciphertext length without padding; with padding an additional block may be
   // produced, but EVP_EncryptFinal_ex handles that internally and we resize
   // afterwards.
-  size_t s_Expected{align_up(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
+  size_t s_Expected{AlignUp(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
   p_Output.resize(s_Expected);
   if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
     LOG(ERROR) << "Input and output buffers overlap";
@@ -789,7 +1300,8 @@ size_t AesDecryptEcb(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
     return 0;
   }
 
-  std::vector<unsigned char>().swap(p_Output);
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return 0;
@@ -798,7 +1310,7 @@ size_t AesDecryptEcb(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
   EVP_CIPHER_CTX *s_Ctx{GetOpenSsl()->EvpCipherCtxNew()};
   int32_t s_Len{0};
   int32_t s_PlaintextLen{0};
-  size_t s_Expected{align_up(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
+  size_t s_Expected{AlignUp(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
   p_Output.resize(s_Expected);
   if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
     LOG(ERROR) << "Input and output buffers overlap";
@@ -926,7 +1438,8 @@ size_t AesEncryptCbc(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
     return 0;
   }
 
-  std::vector<unsigned char>().swap(p_Output);
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return 0;
@@ -935,7 +1448,7 @@ size_t AesEncryptCbc(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
   EVP_CIPHER_CTX *s_Ctx{GetOpenSsl()->EvpCipherCtxNew()};
   int32_t s_Len{0};
   int32_t s_CiphertextLen{0};
-  size_t s_Expected{align_up(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
+  size_t s_Expected{AlignUp(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
   p_Output.resize(s_Expected);
   if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
     LOG(ERROR) << "Input and output buffers overlap";
@@ -1057,7 +1570,8 @@ size_t AesDecryptCbc(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
     return 0;
   }
 
-  std::vector<unsigned char>().swap(p_Output);
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return 0;
@@ -1066,7 +1580,7 @@ size_t AesDecryptCbc(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
   EVP_CIPHER_CTX *s_Ctx{GetOpenSsl()->EvpCipherCtxNew()};
   int32_t s_Len{0};
   int32_t s_PlaintextLen{0};
-  size_t s_Expected{align_up(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
+  size_t s_Expected{AlignUp(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
   p_Output.resize(s_Expected);
   if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
     LOG(ERROR) << "Input and output buffers overlap";
@@ -1206,8 +1720,9 @@ size_t AesEncryptXts(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
   EVP_CIPHER_CTX *s_Ctx{GetOpenSsl()->EvpCipherCtxNew()};
   int32_t s_Len{0};
   int32_t s_CiphertextLen{0};
-  size_t s_Expected{align_up(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
-  std::vector<unsigned char>().swap(p_Output);
+  size_t s_Expected{AlignUp(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
   p_Output.resize(s_Expected);
   if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
     LOG(ERROR) << "Input and output buffers overlap";
@@ -1327,7 +1842,8 @@ size_t AesDecryptXts(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
     return 0;
   }
 
-  std::vector<unsigned char>().swap(p_Output);
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return 0;
@@ -1336,7 +1852,7 @@ size_t AesDecryptXts(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
   EVP_CIPHER_CTX *s_Ctx{GetOpenSsl()->EvpCipherCtxNew()};
   int32_t s_Len{0};
   int32_t s_PlaintextLen{0};
-  size_t s_Expected{align_up(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
+  size_t s_Expected{AlignUp(p_InputLen, static_cast<size_t>(AES_BLOCK_SIZE))};
   p_Output.resize(s_Expected);
   if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
     LOG(ERROR) << "Input and output buffers overlap";
@@ -1397,6 +1913,21 @@ fail:
   s_Ctx = nullptr;
 
   return 0;
+}
+
+// Returns the AES-ECB cipher variant matching the key length, or nullptr if
+// the key length is invalid. Used by the CBC-CTS block loops.
+static const EVP_CIPHER *GetAesEcbCipher(size_t p_KeyLen) {
+  if (p_KeyLen == c_Aes128KeySizeBytes_) {
+    return EVP_aes_128_ecb();
+  }
+  if (p_KeyLen == c_Aes192KeySizeBytes_) {
+    return EVP_aes_192_ecb();
+  }
+  if (p_KeyLen == c_Aes256KeySizeBytes_) {
+    return EVP_aes_256_ecb();
+  }
+  return nullptr;
 }
 
 // ============================================================================
@@ -1469,7 +2000,8 @@ size_t AesEncryptCbcCts(const unsigned char *p_Key, size_t p_KeyLen, const unsig
     return 0;
   }
 
-  std::vector<unsigned char>().swap(p_Output);
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return 0;
@@ -1484,8 +2016,8 @@ size_t AesEncryptCbcCts(const unsigned char *p_Key, size_t p_KeyLen, const unsig
 
   // Temporary buffers for the ECB output and the chaining IV.
   std::vector<unsigned char> s_TempBlock(AES_BLOCK_SIZE);
-  std::vector<unsigned char> s_TempIv(AES_BLOCK_SIZE);
-  std::copy(p_Iv, p_Iv + AES_BLOCK_SIZE, s_TempIv.begin()); // -V1004 - `p_Iv` checked for nullptr above
+  unsigned char s_TempIv[AES_BLOCK_SIZE]{0}; // Flawfinder: ignore - Fixed-size, AES_BLOCK_SIZE is constant (16 bytes)
+  std::copy(p_Iv, p_Iv + AES_BLOCK_SIZE, s_TempIv);
 
   size_t s_InOffset{0};
   size_t s_OutOffset{0};
@@ -1493,27 +2025,41 @@ size_t AesEncryptCbcCts(const unsigned char *p_Key, size_t p_KeyLen, const unsig
   // --- Full-block CBC loop --------------------------------------------------
   // For each full 16-byte block: XOR with the chaining IV, encrypt via ECB,
   // store the ciphertext, and update the chaining IV to the new ciphertext.
+  // A single ECB context is reused for all blocks.
+  EVP_CIPHER_CTX *s_Ctx{GetOpenSsl()->EvpCipherCtxNew()};
+  const EVP_CIPHER *s_Cipher{GetAesEcbCipher(p_KeyLen)};
+  if (s_Ctx == nullptr || s_Cipher == nullptr || GetOpenSsl()->EvpEncryptInitEx(s_Ctx, s_Cipher, nullptr, p_Key, nullptr) != 1 || GetOpenSsl()->EvpCipherCtxSetPadding(s_Ctx, 0) != 1) {
+    LOG(ERROR) << "EVP encrypt init failed";
+    EVP_CIPHER_CTX_free(s_Ctx);
+    goto fail;
+  }
+
   while (s_InOffset + AES_BLOCK_SIZE <= p_InputLen) {
-    unsigned char s_InputBlock[AES_BLOCK_SIZE]; // Flawfinder: ignore - Fixed-size, AES_BLOCK_SIZE is constant (16 bytes)
+    unsigned char s_InputBlock[AES_BLOCK_SIZE]{0}; // Flawfinder: ignore - Fixed-size, AES_BLOCK_SIZE is constant (16 bytes)
     for (size_t i{0}; i < AES_BLOCK_SIZE; ++i) {
       s_InputBlock[i] = p_Input[s_InOffset + i] ^ s_TempIv[i];
     }
-    if (AesEncryptEcb(p_Key, p_KeyLen, s_InputBlock, AES_BLOCK_SIZE, s_TempBlock, 0) != AES_BLOCK_SIZE) {
+    int32_t s_Len{0};
+    if (GetOpenSsl()->EvpEncryptUpdate(s_Ctx, p_Output.data() + s_OutOffset, &s_Len, s_InputBlock, AES_BLOCK_SIZE) != 1 || s_Len != AES_BLOCK_SIZE) {
       LOG(ERROR) << "Error encrypting data";
+      EVP_CIPHER_CTX_free(s_Ctx);
       goto fail;
     }
-    std::copy(s_TempBlock.begin(), s_TempBlock.end(), p_Output.begin() + s_OutOffset);
-    std::copy(s_TempBlock.begin(), s_TempBlock.begin() + AES_BLOCK_SIZE, s_TempIv.begin());
+    std::copy(p_Output.begin() + s_OutOffset, p_Output.begin() + s_OutOffset + AES_BLOCK_SIZE, s_TempIv);
     s_InOffset += AES_BLOCK_SIZE;
     s_OutOffset += AES_BLOCK_SIZE;
   }
+
+  EVP_CIPHER_CTX_free(s_Ctx);
+  s_Ctx = nullptr;
 
   // --- Partial trailing block (Ciphertext stealing) -------------------------
   // Encrypt the chaining IV in ECB mode and XOR byte-by-byte with the
   // remaining plaintext. This produces a ciphertext fragment that is exactly
   // as long as the leftover plaintext.
   if (s_InOffset < p_InputLen) {
-    if (AesEncryptEcb(p_Key, p_KeyLen, s_TempIv.data(), AES_BLOCK_SIZE, s_TempBlock, 0) != AES_BLOCK_SIZE) {
+    const unsigned char *s_TailIv{(s_InOffset == AES_BLOCK_SIZE) ? p_Iv : s_TempIv};
+    if (AesEncryptEcb(p_Key, p_KeyLen, s_TailIv, AES_BLOCK_SIZE, s_TempBlock, 0) != AES_BLOCK_SIZE) {
       LOG(ERROR) << "Error encrypting data";
       goto fail;
     }
@@ -1591,7 +2137,8 @@ size_t AesDecryptCbcCts(const unsigned char *p_Key, size_t p_KeyLen, const unsig
     return 0;
   }
 
-  std::vector<unsigned char>().swap(p_Output);
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return 0;
@@ -1604,8 +2151,8 @@ size_t AesDecryptCbcCts(const unsigned char *p_Key, size_t p_KeyLen, const unsig
   }
 
   std::vector<unsigned char> s_TempBlock(AES_BLOCK_SIZE);
-  std::vector<unsigned char> s_TempIv(AES_BLOCK_SIZE);
-  std::copy(p_Iv, p_Iv + AES_BLOCK_SIZE, s_TempIv.begin()); // -V1004 - `p_Iv` checked for nullptr above
+  unsigned char s_TempIv[AES_BLOCK_SIZE]{0}; // Flawfinder: ignore - Fixed-size, AES_BLOCK_SIZE is constant (16 bytes)
+  std::copy(p_Iv, p_Iv + AES_BLOCK_SIZE, s_TempIv);
 
   size_t s_InOffset{0};
   size_t s_OutOffset{0};
@@ -1613,26 +2160,42 @@ size_t AesDecryptCbcCts(const unsigned char *p_Key, size_t p_KeyLen, const unsig
   // --- Full-block CBC decryption --------------------------------------------
   // ECB-decrypt each block, then XOR with the chaining IV. The chaining IV for
   // the next block is the *ciphertext* of the current block (before XOR),
-  // matching standard CBC semantics.
+  // matching standard CBC semantics. A single ECB context is reused for all
+  // blocks.
+  EVP_CIPHER_CTX *s_Ctx{GetOpenSsl()->EvpCipherCtxNew()};
+  const EVP_CIPHER *s_Cipher{GetAesEcbCipher(p_KeyLen)};
+  if (s_Ctx == nullptr || s_Cipher == nullptr || GetOpenSsl()->EvpDecryptInitEx(s_Ctx, s_Cipher, nullptr, p_Key, nullptr) != 1 || GetOpenSsl()->EvpCipherCtxSetPadding(s_Ctx, 0) != 1) {
+    LOG(ERROR) << "EVP decrypt init failed";
+    EVP_CIPHER_CTX_free(s_Ctx);
+    goto fail;
+  }
+
   while (s_InOffset + AES_BLOCK_SIZE <= p_InputLen) {
-    if (AesDecryptEcb(p_Key, p_KeyLen, p_Input + s_InOffset, AES_BLOCK_SIZE, s_TempBlock, 0) != AES_BLOCK_SIZE) {
+    unsigned char s_PlainBlock[AES_BLOCK_SIZE]; // Flawfinder: ignore - Fixed-size, AES_BLOCK_SIZE is constant (16 bytes)
+    int32_t s_Len{0};
+    if (GetOpenSsl()->EvpDecryptUpdate(s_Ctx, s_PlainBlock, &s_Len, p_Input + s_InOffset, AES_BLOCK_SIZE) != 1 || s_Len != AES_BLOCK_SIZE) {
       LOG(ERROR) << "Error decrypting data";
+      EVP_CIPHER_CTX_free(s_Ctx);
       goto fail;
     }
     for (size_t i{0}; i < AES_BLOCK_SIZE; ++i) {
-      p_Output[s_OutOffset + i] = s_TempBlock[i] ^ s_TempIv[i];
+      p_Output[s_OutOffset + i] = s_PlainBlock[i] ^ s_TempIv[i];
     }
     // Save the ciphertext block as the next chaining IV.
-    std::copy(p_Input + s_InOffset, p_Input + s_InOffset + AES_BLOCK_SIZE, s_TempIv.begin());
+    std::copy(p_Input + s_InOffset, p_Input + s_InOffset + AES_BLOCK_SIZE, s_TempIv);
     s_InOffset += AES_BLOCK_SIZE;
     s_OutOffset += AES_BLOCK_SIZE;
   }
+
+  EVP_CIPHER_CTX_free(s_Ctx);
+  s_Ctx = nullptr;
 
   // --- Partial trailing block -----------------------------------------------
   // See the Doxygen note above for why AesEncryptEcb is called here instead of
   // AesDecryptEcb.
   if (s_InOffset < p_InputLen) {
-    if (AesEncryptEcb(p_Key, p_KeyLen, s_TempIv.data(), AES_BLOCK_SIZE, s_TempBlock, 0) != AES_BLOCK_SIZE) {
+    const unsigned char *s_TailIv{(s_InOffset == AES_BLOCK_SIZE) ? p_Iv : s_TempIv};
+    if (AesEncryptEcb(p_Key, p_KeyLen, s_TailIv, AES_BLOCK_SIZE, s_TempBlock, 0) != AES_BLOCK_SIZE) {
       LOG(ERROR) << "Error encrypting data";
       goto fail;
     }
@@ -1683,7 +2246,8 @@ bool Sha256(const unsigned char *p_Input, size_t p_InputLen, std::vector<unsigne
     return false;
   }
 
-  std::vector<unsigned char>().swap(p_Output);
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return false;
@@ -1775,7 +2339,8 @@ bool HmacSha1(const unsigned char *p_Key, int32_t p_KeyLen, const unsigned char 
     return false;
   }
 
-  std::vector<unsigned char>().swap(p_Output);
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return false;
@@ -1873,7 +2438,8 @@ bool HmacSha256(const unsigned char *p_Key, int32_t p_KeyLen, const unsigned cha
     return false;
   }
 
-  std::vector<unsigned char>().swap(p_Output);
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return false;
@@ -1978,7 +2544,8 @@ bool Cmac(const unsigned char *p_Key, int32_t p_KeyLen, const unsigned char *p_I
     return false;
   }
 
-  std::vector<unsigned char>().swap(p_Output);
+  // Capacity is retained so retry loops do not reallocate.
+  p_Output.clear();
 
   if (s_ArgError) {
     return false;
@@ -2048,4 +2615,757 @@ fail:
   s_Ctx = nullptr;
 
   return false;
+}
+
+// ============================================================================
+// Streaming APIs
+// ============================================================================
+//
+// Incremental forms of the one-shot primitives above. Each constructor runs
+// the same OpenSSL init sequence as its one-shot counterpart and stores the
+// context as a member; Final() consumes (frees) it, and the destructor frees
+// whatever is left. The anonymous-namespace helpers hold the shared EVP call
+// sequences so the per-class code is reduced to argument selection.
+
+namespace {
+
+/*
+ * @brief Validates the streaming AES-ECB arguments and selects the cipher.
+ *
+ * @return The cipher variant, or nullptr on invalid arguments (logged).
+ */
+const EVP_CIPHER *EcbStreamCipher(const unsigned char *p_Key, size_t p_KeyLen) {
+  if (p_Key == nullptr) {
+    LOG(ERROR) << "Key data is NULL";
+    return nullptr;
+  }
+  if (p_KeyLen == 0) {
+    LOG(ERROR) << "Key length is zero";
+    return nullptr;
+  }
+  if (p_KeyLen == c_Aes128KeySizeBytes_) {
+    return EVP_aes_128_ecb();
+  }
+  if (p_KeyLen == c_Aes192KeySizeBytes_) {
+    return EVP_aes_192_ecb();
+  }
+  if (p_KeyLen == c_Aes256KeySizeBytes_) {
+    return EVP_aes_256_ecb();
+  }
+  LOG(ERROR) << "Key length is invalid";
+  return nullptr;
+}
+
+/*
+ * @brief Validates the streaming AES-CBC arguments and selects the cipher.
+ *
+ * @return The cipher variant, or nullptr on invalid arguments (logged).
+ */
+const EVP_CIPHER *CbcStreamCipher(const unsigned char *p_Key, size_t p_KeyLen, const unsigned char *p_Iv) {
+  if (p_Key == nullptr) {
+    LOG(ERROR) << "Key data is NULL";
+    return nullptr;
+  }
+  if (p_KeyLen == 0) {
+    LOG(ERROR) << "Key length is zero";
+    return nullptr;
+  }
+  if (p_KeyLen != c_Aes128KeySizeBytes_ && p_KeyLen != c_Aes192KeySizeBytes_ && p_KeyLen != c_Aes256KeySizeBytes_) {
+    LOG(ERROR) << "Key length is invalid";
+    return nullptr;
+  }
+  if (p_Iv == nullptr) {
+    LOG(ERROR) << "IV is NULL";
+    return nullptr;
+  }
+  if (p_KeyLen == c_Aes128KeySizeBytes_) {
+    return EVP_aes_128_cbc();
+  }
+  if (p_KeyLen == c_Aes192KeySizeBytes_) {
+    return EVP_aes_192_cbc();
+  }
+  return EVP_aes_256_cbc();
+}
+
+/*
+ * @brief Validates the streaming AES-XTS arguments and selects the cipher.
+ *
+ * XTS supports only 128 and 256-bit sub-keys (no 192-bit variant).
+ *
+ * @return The cipher variant, or nullptr on invalid arguments (logged).
+ */
+const EVP_CIPHER *XtsStreamCipher(const unsigned char *p_Key, size_t p_KeyLen, const unsigned char *p_Iv) {
+  if (p_Key == nullptr) {
+    LOG(ERROR) << "Key data is NULL";
+    return nullptr;
+  }
+  if (p_KeyLen == 0) {
+    LOG(ERROR) << "Key length is zero";
+    return nullptr;
+  }
+  if (p_KeyLen != c_Aes128KeySizeBytes_ && p_KeyLen != c_Aes256KeySizeBytes_) {
+    LOG(ERROR) << "Key length is invalid";
+    return nullptr;
+  }
+  if (p_Iv == nullptr) {
+    LOG(ERROR) << "IV is NULL";
+    return nullptr;
+  }
+  if (p_KeyLen == c_Aes128KeySizeBytes_) {
+    return EVP_aes_128_xts();
+  }
+  return EVP_aes_256_xts();
+}
+
+/*
+ * @brief Creates and initializes an EVP cipher context for a streaming cipher.
+ *
+ * A NULL @p p_Cipher means the mode-specific selector already rejected (and
+ * logged) the arguments.
+ *
+ * @return The initialized context, or nullptr on failure (logged).
+ */
+EVP_CIPHER_CTX *CipherStreamInit(const EVP_CIPHER *p_Cipher, const unsigned char *p_Key, const unsigned char *p_Iv, bool p_Encrypt, int32_t p_Padding) {
+  if (p_Cipher == nullptr) {
+    return nullptr;
+  }
+  if (p_Padding != 0 && p_Padding != 1) {
+    LOG(ERROR) << "Invalid padding option";
+    return nullptr;
+  }
+
+  EVP_CIPHER_CTX *s_Ctx{GetOpenSsl()->EvpCipherCtxNew()};
+  if (s_Ctx == nullptr) {
+    LOG(ERROR) << "EVP_CIPHER_CTX_new";
+    return nullptr;
+  }
+
+  const int s_Init{p_Encrypt ? GetOpenSsl()->EvpEncryptInitEx(s_Ctx, p_Cipher, nullptr, p_Key, p_Iv) : GetOpenSsl()->EvpDecryptInitEx(s_Ctx, p_Cipher, nullptr, p_Key, p_Iv)};
+  if (s_Init != 1) {
+    LOG(ERROR) << (p_Encrypt ? "EVP_EncryptInit_ex" : "EVP_DecryptInit_ex");
+    EVP_CIPHER_CTX_free(s_Ctx);
+    return nullptr;
+  }
+
+  if (GetOpenSsl()->EvpCipherCtxSetPadding(s_Ctx, p_Padding) != 1) {
+    LOG(ERROR) << "EVP_CIPHER_CTX_set_padding";
+    EVP_CIPHER_CTX_free(s_Ctx);
+    return nullptr;
+  }
+
+  return s_Ctx;
+}
+
+/*
+ * @brief Processes a chunk through a streaming cipher, appending the result.
+ *
+ * A zero-length chunk is a no-op.
+ *
+ * @return true on success.
+ */
+bool CipherStreamUpdate(EVP_CIPHER_CTX *p_Ctx, bool p_Encrypt, const unsigned char *p_Input, size_t p_InputLen, std::vector<unsigned char> &p_Output) {
+  if (p_Ctx == nullptr) {
+    LOG(ERROR) << "Cipher stream is not initialized or was already finalized";
+    return false;
+  }
+  if (p_Input == nullptr) {
+    LOG(ERROR) << "Input data is NULL";
+    return false;
+  }
+  if (p_InputLen == 0) {
+    return true;
+  }
+  if (p_InputLen > static_cast<size_t>(INT32_MAX)) {
+    // EVP cipher calls take the input length as an int
+    LOG(ERROR) << "Input length is too large";
+    return false;
+  }
+  if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
+    LOG(ERROR) << "Input and output buffers overlap";
+    return false;
+  }
+
+  // EVP cipher Update can write up to one block beyond the input length
+  const size_t s_Offset{p_Output.size()};
+  p_Output.resize(s_Offset + p_InputLen + AES_BLOCK_SIZE);
+  if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
+    LOG(ERROR) << "Input and output buffers overlap";
+    p_Output.resize(s_Offset);
+    return false;
+  }
+
+  int s_Len{0};
+  const int s_Result{p_Encrypt ? GetOpenSsl()->EvpEncryptUpdate(p_Ctx, p_Output.data() + s_Offset, &s_Len, p_Input, static_cast<int>(p_InputLen)) : GetOpenSsl()->EvpDecryptUpdate(p_Ctx, p_Output.data() + s_Offset, &s_Len, p_Input, static_cast<int>(p_InputLen))};
+  if (s_Result != 1) {
+    LOG(ERROR) << (p_Encrypt ? "EVP_EncryptUpdate" : "EVP_DecryptUpdate");
+    p_Output.resize(s_Offset);
+    return false;
+  }
+
+  p_Output.resize(s_Offset + static_cast<size_t>(s_Len));
+  return true;
+}
+
+/*
+ * @brief Appends the final block(s) of a streaming cipher, consuming (freeing)
+ *        the context.
+ *
+ * @return true on success.
+ */
+bool CipherStreamFinal(EVP_CIPHER_CTX *&p_Ctx, bool p_Encrypt, std::vector<unsigned char> &p_Output) {
+  if (p_Ctx == nullptr) {
+    LOG(ERROR) << "Cipher stream is not initialized or was already finalized";
+    return false;
+  }
+
+  const size_t s_Offset{p_Output.size()};
+  p_Output.resize(s_Offset + AES_BLOCK_SIZE);
+  int s_Len{0};
+  const int s_Result{p_Encrypt ? GetOpenSsl()->EvpEncryptFinalEx(p_Ctx, p_Output.data() + s_Offset, &s_Len) : GetOpenSsl()->EvpDecryptFinalEx(p_Ctx, p_Output.data() + s_Offset, &s_Len)};
+  EVP_CIPHER_CTX_free(p_Ctx);
+  p_Ctx = nullptr;
+  if (s_Result != 1) {
+    LOG(ERROR) << (p_Encrypt ? "EVP_EncryptFinal_ex" : "EVP_DecryptFinal_ex");
+    p_Output.resize(s_Offset);
+    return false;
+  }
+
+  p_Output.resize(s_Offset + static_cast<size_t>(s_Len));
+  return true;
+}
+
+/*
+ * @brief Creates and initializes an EVP_MAC context for a streaming MAC.
+ *
+ * @param p_MacName
+ *     EVP_MAC algorithm to fetch ("HMAC" or "CMAC").
+ * @param p_ParamName
+ *     Algorithm parameter name ("digest" for HMAC, "cipher" for CMAC).
+ * @param p_ParamValue
+ *     Algorithm parameter value (e.g. "SHA256", "AES-128-CBC"); NULL when the
+ *     key length matched no known variant.
+ * @param p_Key
+ *     MAC key.
+ * @param p_KeyLen
+ *     Key length in bytes.
+ * @return The initialized context, or nullptr on failure (logged).
+ */
+EVP_MAC_CTX *MacStreamInit(const char *p_MacName, const char *p_ParamName, const char *p_ParamValue, const unsigned char *p_Key, int32_t p_KeyLen) {
+  if (p_Key == nullptr) {
+    LOG(ERROR) << "Input data is NULL";
+    return nullptr;
+  }
+  if (p_KeyLen <= 0) {
+    LOG(ERROR) << "Input length is zero";
+    return nullptr;
+  }
+  if (p_ParamValue == nullptr) {
+    // The caller derives the digest/cipher name from the key length, so a
+    // NULL value means the key length is not supported
+    LOG(ERROR) << "Key length is invalid";
+    return nullptr;
+  }
+
+  EVP_MAC *s_Mac{GetOpenSsl()->EvpMacFetch(nullptr, p_MacName, nullptr)};
+  if (s_Mac == nullptr) {
+    LOG(ERROR) << "EVP_MAC_fetch";
+    return nullptr;
+  }
+  EVP_MAC_CTX *s_Ctx{GetOpenSsl()->EvpMacCtxNew(s_Mac)};
+  // The MAC object is no longer needed after the context is created.
+  EVP_MAC_free(s_Mac);
+  if (s_Ctx == nullptr) {
+    LOG(ERROR) << "EVP_MAC_CTX_new";
+    return nullptr;
+  }
+
+  OSSL_PARAM s_Params[2];
+  s_Params[0] = OSSL_PARAM_construct_utf8_string(p_ParamName, const_cast<char *>(p_ParamValue), 0);
+  s_Params[1] = OSSL_PARAM_construct_end();
+  if (GetOpenSsl()->EvpMacInit(s_Ctx, p_Key, static_cast<size_t>(p_KeyLen), s_Params) != 1) {
+    LOG(ERROR) << "EVP_MAC_init";
+    EVP_MAC_CTX_free(s_Ctx);
+    return nullptr;
+  }
+
+  return s_Ctx;
+}
+
+/*
+ * @brief Feeds a chunk into a streaming MAC context.
+ *
+ * A zero-length chunk is a no-op.
+ *
+ * @return true on success; false on an invalid/consumed context or NULL data.
+ */
+bool MacStreamUpdate(EVP_MAC_CTX *p_Ctx, const unsigned char *p_Data, size_t p_Len) {
+  if (p_Ctx == nullptr) {
+    LOG(ERROR) << "MAC stream is not initialized or was already finalized";
+    return false;
+  }
+  if (p_Data == nullptr) {
+    LOG(ERROR) << "Input data is NULL";
+    return false;
+  }
+  if (p_Len == 0) {
+    return true;
+  }
+  if (GetOpenSsl()->EvpMacUpdate(p_Ctx, p_Data, p_Len) != 1) {
+    LOG(ERROR) << "EVP_MAC_update";
+    return false;
+  }
+  return true;
+}
+
+/*
+ * @brief Finalizes a streaming MAC, consuming (freeing) the context.
+ *
+ * @param p_Ctx
+ *     Context pointer, NULLed out on return.
+ * @param p_OutputSize
+ *     Expected tag size in bytes.
+ * @param p_Output
+ *     [out] Tag (previous contents are discarded).
+ * @return true on success.
+ */
+bool MacStreamFinal(EVP_MAC_CTX *&p_Ctx, size_t p_OutputSize, std::vector<unsigned char> &p_Output) {
+  std::vector<unsigned char>().swap(p_Output);
+
+  if (p_Ctx == nullptr) {
+    LOG(ERROR) << "MAC stream is not initialized or was already finalized";
+    return false;
+  }
+
+  p_Output.resize(p_OutputSize, '\0');
+  size_t s_MacLen{p_OutputSize};
+  const int s_Result{GetOpenSsl()->EvpMacFinal(p_Ctx, p_Output.data(), &s_MacLen, p_Output.size())};
+  EVP_MAC_CTX_free(p_Ctx);
+  p_Ctx = nullptr;
+  if (s_Result != 1) {
+    LOG(ERROR) << "EVP_MAC_final";
+    std::vector<unsigned char>().swap(p_Output);
+    return false;
+  }
+
+  p_Output.resize(s_MacLen);
+  return true;
+}
+
+} // namespace
+
+// ----------------------------------------------------------------------------
+// AesEcbStream
+// ----------------------------------------------------------------------------
+
+AesEcbStream::AesEcbStream(const unsigned char *p_Key, size_t p_KeyLen, const unsigned char * /* p_Iv */, bool p_Encrypt, int32_t p_Padding) : m_Ctx{CipherStreamInit(EcbStreamCipher(p_Key, p_KeyLen), p_Key, nullptr, p_Encrypt, p_Padding)}, m_Encrypt{p_Encrypt} {
+}
+
+AesEcbStream::~AesEcbStream() {
+  EVP_CIPHER_CTX_free(m_Ctx);
+}
+
+bool AesEcbStream::IsValid() const {
+  return m_Ctx != nullptr;
+}
+
+bool AesEcbStream::Update(const unsigned char *p_Input, size_t p_InputLen, std::vector<unsigned char> &p_Output) {
+  return CipherStreamUpdate(m_Ctx, m_Encrypt, p_Input, p_InputLen, p_Output);
+}
+
+bool AesEcbStream::Final(std::vector<unsigned char> &p_Output) {
+  return CipherStreamFinal(m_Ctx, m_Encrypt, p_Output);
+}
+
+// ----------------------------------------------------------------------------
+// AesCbcStream
+// ----------------------------------------------------------------------------
+
+AesCbcStream::AesCbcStream(const unsigned char *p_Key, size_t p_KeyLen, const unsigned char *p_Iv, bool p_Encrypt, int32_t p_Padding) : m_Ctx{CipherStreamInit(CbcStreamCipher(p_Key, p_KeyLen, p_Iv), p_Key, p_Iv, p_Encrypt, p_Padding)}, m_Encrypt{p_Encrypt} {
+}
+
+AesCbcStream::~AesCbcStream() {
+  EVP_CIPHER_CTX_free(m_Ctx);
+}
+
+bool AesCbcStream::IsValid() const {
+  return m_Ctx != nullptr;
+}
+
+bool AesCbcStream::Update(const unsigned char *p_Input, size_t p_InputLen, std::vector<unsigned char> &p_Output) {
+  return CipherStreamUpdate(m_Ctx, m_Encrypt, p_Input, p_InputLen, p_Output);
+}
+
+bool AesCbcStream::Final(std::vector<unsigned char> &p_Output) {
+  return CipherStreamFinal(m_Ctx, m_Encrypt, p_Output);
+}
+
+// ----------------------------------------------------------------------------
+// AesXtsStream
+// ----------------------------------------------------------------------------
+
+AesXtsStream::AesXtsStream(const unsigned char *p_Key, size_t p_KeyLen, const unsigned char *p_Iv, bool p_Encrypt, int32_t p_Padding) : m_Ctx{CipherStreamInit(XtsStreamCipher(p_Key, p_KeyLen, p_Iv), p_Key, p_Iv, p_Encrypt, p_Padding)}, m_Encrypt{p_Encrypt} {
+}
+
+AesXtsStream::~AesXtsStream() {
+  EVP_CIPHER_CTX_free(m_Ctx);
+}
+
+bool AesXtsStream::IsValid() const {
+  return m_Ctx != nullptr;
+}
+
+bool AesXtsStream::Update(const unsigned char *p_Input, size_t p_InputLen, std::vector<unsigned char> &p_Output) {
+  return CipherStreamUpdate(m_Ctx, m_Encrypt, p_Input, p_InputLen, p_Output);
+}
+
+bool AesXtsStream::Final(std::vector<unsigned char> &p_Output) {
+  return CipherStreamFinal(m_Ctx, m_Encrypt, p_Output);
+}
+
+// ----------------------------------------------------------------------------
+// AesCbcCtsStream
+// ----------------------------------------------------------------------------
+
+AesCbcCtsStream::AesCbcCtsStream(const unsigned char *p_Key, size_t p_KeyLen, const unsigned char *p_Iv, bool p_Encrypt) : m_Encrypt{p_Encrypt} {
+  bool s_ArgError{false};
+
+  if (p_Key == nullptr) {
+    LOG(ERROR) << "Key data is NULL";
+    s_ArgError = true;
+  }
+  if (p_KeyLen == 0) {
+    LOG(ERROR) << "Key length is zero";
+    s_ArgError = true;
+  }
+  if (p_KeyLen != c_Aes128KeySizeBytes_ && p_KeyLen != c_Aes192KeySizeBytes_ && p_KeyLen != c_Aes256KeySizeBytes_) {
+    LOG(ERROR) << "Unknown key size";
+    s_ArgError = true;
+  }
+  if (p_Iv == nullptr) {
+    LOG(ERROR) << "IV is NULL";
+    s_ArgError = true;
+  }
+  if (s_ArgError) {
+    return;
+  }
+
+  // A single ECB context (padding off) is reused for all blocks, mirroring
+  // the one-shot CBC-CTS functions.
+  m_Ctx = GetOpenSsl()->EvpCipherCtxNew();
+  const EVP_CIPHER *s_Cipher{GetAesEcbCipher(p_KeyLen)};
+  bool s_InitFailed{m_Ctx == nullptr || s_Cipher == nullptr};
+  if (!s_InitFailed) {
+    const int s_Init{p_Encrypt ? GetOpenSsl()->EvpEncryptInitEx(m_Ctx, s_Cipher, nullptr, p_Key, nullptr) : GetOpenSsl()->EvpDecryptInitEx(m_Ctx, s_Cipher, nullptr, p_Key, nullptr)};
+    s_InitFailed = s_Init != 1 || GetOpenSsl()->EvpCipherCtxSetPadding(m_Ctx, 0) != 1;
+  }
+  if (s_InitFailed) {
+    LOG(ERROR) << (p_Encrypt ? "EVP encrypt init failed" : "EVP decrypt init failed");
+    EVP_CIPHER_CTX_free(m_Ctx);
+    m_Ctx = nullptr;
+    return;
+  }
+
+  m_Key.assign(p_Key, p_Key + p_KeyLen);
+  m_Iv.assign(p_Iv, p_Iv + AES_BLOCK_SIZE);
+  m_ChainingIv.assign(p_Iv, p_Iv + AES_BLOCK_SIZE);
+}
+
+AesCbcCtsStream::~AesCbcCtsStream() {
+  EVP_CIPHER_CTX_free(m_Ctx);
+}
+
+bool AesCbcCtsStream::IsValid() const {
+  return m_Ctx != nullptr;
+}
+
+bool AesCbcCtsStream::ProcessBlock(const unsigned char *p_Input, unsigned char *p_Output) {
+  int32_t s_Len{0};
+  if (m_Encrypt) {
+    // XOR with the chaining IV, then ECB-encrypt; the new ciphertext is the
+    // next chaining IV.
+    unsigned char s_InputBlock[AES_BLOCK_SIZE]{0}; // Flawfinder: ignore - Fixed-size, AES_BLOCK_SIZE is constant (16 bytes)
+    for (size_t i{0}; i < AES_BLOCK_SIZE; i++) {
+      s_InputBlock[i] = p_Input[i] ^ m_ChainingIv[i];
+    }
+    if (GetOpenSsl()->EvpEncryptUpdate(m_Ctx, p_Output, &s_Len, s_InputBlock, AES_BLOCK_SIZE) != 1 || s_Len != AES_BLOCK_SIZE) {
+      LOG(ERROR) << "Error encrypting data";
+      return false;
+    }
+    std::copy(p_Output, p_Output + AES_BLOCK_SIZE, m_ChainingIv.begin());
+  } else {
+    // ECB-decrypt, then XOR with the chaining IV; the consumed ciphertext
+    // block becomes the next chaining IV, saved only after the XOR has read
+    // the previous one.
+    unsigned char s_PlainBlock[AES_BLOCK_SIZE]; // Flawfinder: ignore - Fixed-size, AES_BLOCK_SIZE is constant (16 bytes)
+    if (GetOpenSsl()->EvpDecryptUpdate(m_Ctx, s_PlainBlock, &s_Len, p_Input, AES_BLOCK_SIZE) != 1 || s_Len != AES_BLOCK_SIZE) {
+      LOG(ERROR) << "Error decrypting data";
+      return false;
+    }
+    for (size_t i{0}; i < AES_BLOCK_SIZE; i++) {
+      p_Output[i] = s_PlainBlock[i] ^ m_ChainingIv[i];
+    }
+    std::copy(p_Input, p_Input + AES_BLOCK_SIZE, m_ChainingIv.begin());
+  }
+  m_FullBlocks++;
+  return true;
+}
+
+bool AesCbcCtsStream::Update(const unsigned char *p_Input, size_t p_InputLen, std::vector<unsigned char> &p_Output) {
+  if (m_Ctx == nullptr) {
+    LOG(ERROR) << "Cipher stream is not initialized or was already finalized";
+    return false;
+  }
+  if (p_Input == nullptr) {
+    LOG(ERROR) << "Input data is NULL";
+    return false;
+  }
+  if (p_InputLen == 0) {
+    return true;
+  }
+  if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
+    LOG(ERROR) << "Input and output buffers overlap";
+    return false;
+  }
+
+  // Every complete block across the buffered remainder plus this chunk is
+  // emitted immediately; only the sub-block tail stays buffered.
+  const size_t s_TotalLen{m_Pending.size() + p_InputLen};
+  const size_t s_FullLen{s_TotalLen - (s_TotalLen % AES_BLOCK_SIZE)};
+  const size_t s_OutOffset{p_Output.size()};
+  p_Output.resize(s_OutOffset + s_FullLen);
+  if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
+    LOG(ERROR) << "Input and output buffers overlap";
+    p_Output.resize(s_OutOffset);
+    return false;
+  }
+
+  size_t s_InOffset{0};
+  size_t s_Out{s_OutOffset};
+
+  // Top up the buffered remainder to a full block first
+  if (!m_Pending.empty()) {
+    const size_t s_Take{(AES_BLOCK_SIZE - m_Pending.size() < p_InputLen) ? (AES_BLOCK_SIZE - m_Pending.size()) : p_InputLen};
+    m_Pending.insert(m_Pending.end(), p_Input, p_Input + s_Take);
+    s_InOffset += s_Take;
+    if (m_Pending.size() == AES_BLOCK_SIZE) {
+      if (!ProcessBlock(m_Pending.data(), p_Output.data() + s_Out)) {
+        p_Output.resize(s_OutOffset);
+        return false;
+      }
+      s_Out += AES_BLOCK_SIZE;
+      std::vector<unsigned char>().swap(m_Pending);
+    }
+  }
+
+  while (s_InOffset + AES_BLOCK_SIZE <= p_InputLen) {
+    if (!ProcessBlock(p_Input + s_InOffset, p_Output.data() + s_Out)) {
+      p_Output.resize(s_OutOffset);
+      return false;
+    }
+    s_InOffset += AES_BLOCK_SIZE;
+    s_Out += AES_BLOCK_SIZE;
+  }
+
+  if (s_InOffset < p_InputLen) {
+    m_Pending.insert(m_Pending.end(), p_Input + s_InOffset, p_Input + p_InputLen);
+  }
+
+  return true;
+}
+
+bool AesCbcCtsStream::Final(std::vector<unsigned char> &p_Output) {
+  if (m_Ctx == nullptr) {
+    LOG(ERROR) << "Cipher stream is not initialized or was already finalized";
+    return false;
+  }
+
+  // The context is consumed even when no tail remains
+  EVP_CIPHER_CTX_free(m_Ctx);
+  m_Ctx = nullptr;
+
+  if (m_Pending.empty()) {
+    return true;
+  }
+
+  // Ciphertext stealing: the tail keystream is the ECB *encryption* of the
+  // chaining IV in both directions (see the AesDecryptCbcCts Doxygen note for
+  // why encryption is the forward transformation here). The
+  // `m_FullBlocks == 1` quirk selects the original IV instead of the first
+  // ciphertext block, replicating the one-shot functions exactly.
+  const unsigned char *s_TailIv{(m_FullBlocks == 1) ? m_Iv.data() : m_ChainingIv.data()};
+  std::vector<unsigned char> s_TempBlock;
+  if (AesEncryptEcb(m_Key.data(), m_Key.size(), s_TailIv, AES_BLOCK_SIZE, s_TempBlock, 0) != AES_BLOCK_SIZE) {
+    LOG(ERROR) << "Error encrypting data";
+    return false;
+  }
+
+  for (size_t i{0}; i < m_Pending.size(); i++) {
+    p_Output.push_back(m_Pending[i] ^ s_TempBlock[i]);
+  }
+
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Sha256Stream
+// ----------------------------------------------------------------------------
+
+Sha256Stream::Sha256Stream() {
+  m_Ctx = GetOpenSsl()->EvpMdCtxNew();
+  if (m_Ctx == nullptr) {
+    LOG(ERROR) << "EVP_MD_CTX_new";
+    return;
+  }
+  if (GetOpenSsl()->EvpDigestInitEx(m_Ctx, EVP_sha256(), nullptr) != 1) {
+    LOG(ERROR) << "EVP_DigestInit_ex";
+    EVP_MD_CTX_free(m_Ctx);
+    m_Ctx = nullptr;
+  }
+}
+
+Sha256Stream::~Sha256Stream() {
+  EVP_MD_CTX_free(m_Ctx);
+}
+
+bool Sha256Stream::IsValid() const {
+  return m_Ctx != nullptr;
+}
+
+bool Sha256Stream::Update(const unsigned char *p_Data, size_t p_Len) {
+  if (m_Ctx == nullptr) {
+    LOG(ERROR) << "Digest stream is not initialized or was already finalized";
+    return false;
+  }
+  if (p_Data == nullptr) {
+    LOG(ERROR) << "Input data is NULL";
+    return false;
+  }
+  if (p_Len == 0) {
+    return true;
+  }
+  if (GetOpenSsl()->EvpDigestUpdate(m_Ctx, p_Data, p_Len) != 1) {
+    LOG(ERROR) << "EVP_DigestUpdate";
+    return false;
+  }
+  return true;
+}
+
+bool Sha256Stream::Final(std::vector<unsigned char> &p_Output) {
+  std::vector<unsigned char>().swap(p_Output);
+
+  if (m_Ctx == nullptr) {
+    LOG(ERROR) << "Digest stream is not initialized or was already finalized";
+    return false;
+  }
+
+  p_Output.resize(SHA256_DIGEST_LENGTH, '\0');
+  unsigned int s_DigestLen{SHA256_DIGEST_LENGTH};
+  const int s_Result{GetOpenSsl()->EvpDigestFinalEx(m_Ctx, p_Output.data(), &s_DigestLen)};
+  EVP_MD_CTX_free(m_Ctx);
+  m_Ctx = nullptr;
+  if (s_Result != 1) {
+    LOG(ERROR) << "EVP_DigestFinal_ex";
+    std::vector<unsigned char>().swap(p_Output);
+    return false;
+  }
+
+  p_Output.resize(s_DigestLen);
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// HmacSha1Stream
+// ----------------------------------------------------------------------------
+
+HmacSha1Stream::HmacSha1Stream(const unsigned char *p_Key, int32_t p_KeyLen) : m_Ctx{MacStreamInit("HMAC", "digest", "SHA1", p_Key, p_KeyLen)} {
+}
+
+HmacSha1Stream::~HmacSha1Stream() {
+  EVP_MAC_CTX_free(m_Ctx);
+}
+
+bool HmacSha1Stream::IsValid() const {
+  return m_Ctx != nullptr;
+}
+
+bool HmacSha1Stream::Update(const unsigned char *p_Data, size_t p_Len) {
+  return MacStreamUpdate(m_Ctx, p_Data, p_Len);
+}
+
+bool HmacSha1Stream::Final(std::vector<unsigned char> &p_Output) {
+  return MacStreamFinal(m_Ctx, SHA_DIGEST_LENGTH, p_Output);
+}
+
+// ----------------------------------------------------------------------------
+// HmacSha256Stream
+// ----------------------------------------------------------------------------
+
+HmacSha256Stream::HmacSha256Stream(const unsigned char *p_Key, int32_t p_KeyLen) : m_Ctx{MacStreamInit("HMAC", "digest", "SHA256", p_Key, p_KeyLen)} {
+}
+
+HmacSha256Stream::~HmacSha256Stream() {
+  EVP_MAC_CTX_free(m_Ctx);
+}
+
+bool HmacSha256Stream::IsValid() const {
+  return m_Ctx != nullptr;
+}
+
+bool HmacSha256Stream::Update(const unsigned char *p_Data, size_t p_Len) {
+  return MacStreamUpdate(m_Ctx, p_Data, p_Len);
+}
+
+bool HmacSha256Stream::Final(std::vector<unsigned char> &p_Output) {
+  return MacStreamFinal(m_Ctx, SHA256_DIGEST_LENGTH, p_Output);
+}
+
+// ----------------------------------------------------------------------------
+// CmacStream
+// ----------------------------------------------------------------------------
+
+CmacStream::CmacStream(const unsigned char *p_Key, int32_t p_KeyLen) {
+  const char *s_CipherName{nullptr};
+  if (p_KeyLen == static_cast<int32_t>(c_Aes128KeySizeBytes_)) {
+    s_CipherName = "AES-128-CBC";
+  } else if (p_KeyLen == static_cast<int32_t>(c_Aes192KeySizeBytes_)) {
+    s_CipherName = "AES-192-CBC";
+  } else if (p_KeyLen == static_cast<int32_t>(c_Aes256KeySizeBytes_)) {
+    s_CipherName = "AES-256-CBC";
+  }
+  // A NULL cipher name means the key length is unsupported; MacStreamInit logs it
+  m_Ctx = MacStreamInit("CMAC", "cipher", s_CipherName, p_Key, p_KeyLen);
+}
+
+CmacStream::~CmacStream() {
+  EVP_MAC_CTX_free(m_Ctx);
+}
+
+bool CmacStream::IsValid() const {
+  return m_Ctx != nullptr;
+}
+
+bool CmacStream::Update(const unsigned char *p_Data, size_t p_Len) {
+  return MacStreamUpdate(m_Ctx, p_Data, p_Len);
+}
+
+bool CmacStream::Final(std::vector<unsigned char> &p_Output) {
+  // CMAC always produces a 16-byte tag (one AES block), per RFC 4493
+  return MacStreamFinal(m_Ctx, 0x10, p_Output);
+}
+
+bool RandomBytes(size_t p_Len, std::vector<unsigned char> &p_Output) {
+  std::vector<unsigned char>().swap(p_Output);
+  if (p_Len > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return false;
+  }
+  if (p_Len == 0) {
+    return true;
+  }
+  p_Output.resize(p_Len, '\0');
+  if (GetOpenSsl()->RandBytes(p_Output.data(), static_cast<int>(p_Len)) != 1) {
+    LOG(ERROR) << "Failed to generate random bytes";
+    std::vector<unsigned char>().swap(p_Output);
+    return false;
+  }
+  return true;
 }

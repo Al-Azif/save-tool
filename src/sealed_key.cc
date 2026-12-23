@@ -1,6 +1,3 @@
-// This is an open source non-commercial project. Dear PVS-Studio, please check it.
-// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
-
 /*
  * File: sealed_key.cc
  *
@@ -101,7 +98,7 @@ static bool DeserializeSealedKeyFile(const unsigned char *const p_Input, size_t 
   size_t s_Offset{0};
 
   // Magic bytes (8 bytes including leading NUL).
-  std::memmove(p_Output.magic.data(), p_Input, sizeof(p_Output.magic)); // -V1004 - `p_Input` checked for nullptr above
+  std::memmove(p_Output.magic.data(), p_Input, sizeof(p_Output.magic));
   s_Offset += sizeof(p_Output.magic);
 
   // Version - little-endian uint32. Decoded manually so the code is

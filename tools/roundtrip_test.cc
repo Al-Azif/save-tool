@@ -1,6 +1,3 @@
-// This is an open source non-commercial project. Dear PVS-Studio, please check it.
-// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
-
 /* File:            roundtrip_test.cc
  * Summary:         Debug tool: decrypt, recreate, re-encrypt, and compare a
                     save byte-for-byte.

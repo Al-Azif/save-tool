@@ -1,6 +1,3 @@
-// This is an open source non-commercial project. Dear PVS-Studio, please check it.
-// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
-
 /* File:            save_data_controller_test.cc
  * Summary:         Integration-level unit tests for the Drogon REST API
                     controller (SaveDataController).
