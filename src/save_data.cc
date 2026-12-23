@@ -838,7 +838,7 @@ bool Encrypt(encrypt_context &p_EncCtx, const std::string &p_InputDir, const std
   }
 
   // If the image is still plaintext but the output must be encrypted, encrypt
-  // every non-header block in-place before PfsPackAll runs. PfsPackAll reads
+  // allocated blocks in-place before PfsPackAll runs. PfsPackAll reads
   // inodes via PfsReadBlocks (which decrypts), so the image must already be in
   // its encrypted form for those reads to succeed.
   if (s_ImageIsPlaintext && p_EncCtx.is_encrypted) {
@@ -1107,6 +1107,17 @@ bool Encrypt(encrypt_context &p_EncCtx, const std::string &p_InputDir, const std
     LOG(INFO) << "Header signature regenerated";
   }
 
+  // A fresh save has no previous generation. Snapshot the complete finalized
+  // header block, including the auth code at its end, outside the XTS range.
+  if (p_EncCtx.backup_block != 0) {
+    const uint64_t s_Backup{p_EncCtx.backup_block};
+    if (!s_ImageIsPlaintext || !p_EncCtx.used_block_count || s_Backup < p_EncCtx.used_block_count || s_Backup >= p_EncCtx.image_data.size() / s_Ctx.basic_block_size) {
+      LOG(ERROR) << "Invalid PFS backup block " << s_Backup;
+      return false;
+    }
+    std::memmove(p_EncCtx.image_data.data() + s_Backup * s_Ctx.basic_block_size, p_EncCtx.image_data.data(), s_Ctx.basic_block_size);
+  }
+
   // --- Write output file ----------------------------------------------------
   std::ofstream s_OutFile(p_OutputPath, std::ios::out | std::ios::binary | std::ios::trunc);
   if (!s_OutFile.good()) {
@@ -1216,6 +1227,7 @@ bool BuildEncryptContextFromParams(MappedBuffer &&p_ImageData, uint32_t p_SdKeyV
   p_Ctx.copy_ctr = p_CopyCtr;
   p_Ctx.sealed_key_version = 0;
   p_Ctx.used_block_count = 0;
+  p_Ctx.backup_block = 0;
   p_Ctx.skip_pack = false;
 
   // Retrieve header signing key if needed (key versions > 2).

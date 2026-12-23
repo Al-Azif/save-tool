@@ -1955,7 +1955,7 @@ static std::vector<unsigned char> BuildDirEntryData(uint32_t p_SelfIno, uint32_t
  */
 // Forward declaration of CreateImageFromEntries - shared core used by both
 // PfsCreateImage overloads.
-static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t s_NextIno, const std::string &p_InputDir, uint32_t p_BasicBlockSize, size_t s_DinodeStructSize, size_t s_InodesPerBlock, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, const PfsBlockLayoutMap *p_BlockLayout);
+static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t s_NextIno, const std::string &p_InputDir, uint32_t p_BasicBlockSize, size_t s_DinodeStructSize, size_t s_InodesPerBlock, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, const PfsBlockLayoutMap *p_BlockLayout, PfsImageLayout *p_Layout = nullptr);
 
 static bool ValidateBasicBlockSize(uint32_t p_BasicBlockSize) {
   size_t s_TestBlockSize{PFS_MIN_BLOCK_SIZE};
@@ -2130,7 +2130,7 @@ uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicB
   return 1 + s_InodeBlockCount + s_TotalDataBlocks;
 }
 
-bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData) {
+bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, PfsImageLayout *p_Layout) {
   // --- Validate basic block size --------------------------------------------
   if (!ValidateBasicBlockSize(p_BasicBlockSize)) {
     LOG(ERROR) << "Unsupported basic block size: " << Hex(p_BasicBlockSize);
@@ -2242,7 +2242,7 @@ bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pf
   // the overloaded version. This is handled inside ScanDirectory when the maps
   // are passed.
 
-  return CreateImageFromEntries(s_Entries, s_NextIno, p_InputDir, p_BasicBlockSize, s_DinodeStructSize, s_InodesPerBlock, p_Format, p_IsEncrypted, p_IsSigned, p_SdKeyVer, p_CryptSeed, p_NumBlocks, p_ImageData, nullptr);
+  return CreateImageFromEntries(s_Entries, s_NextIno, p_InputDir, p_BasicBlockSize, s_DinodeStructSize, s_InodesPerBlock, p_Format, p_IsEncrypted, p_IsSigned, p_SdKeyVer, p_CryptSeed, p_NumBlocks, p_ImageData, nullptr, p_Layout);
 }
 
 /*
@@ -2254,7 +2254,7 @@ bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pf
  * already include system entries (ino 0-5) and all user entries with their
  * inode numbers and children lists properly set.
  */
-static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t s_NextIno, const std::string &p_InputDir, uint32_t p_BasicBlockSize, size_t s_DinodeStructSize, size_t s_InodesPerBlock, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, const PfsBlockLayoutMap *p_BlockLayout) {
+static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t s_NextIno, const std::string &p_InputDir, uint32_t p_BasicBlockSize, size_t s_DinodeStructSize, size_t s_InodesPerBlock, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, const PfsBlockLayoutMap *p_BlockLayout, PfsImageLayout *p_Layout) {
   UNUSED(p_InputDir); // Files are read via PfsNewEntry::full_path.
 
   uint32_t s_TotalInodes{s_NextIno};
@@ -2540,6 +2540,15 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
     }
   }
 
+  // The observed 96-block save reserves block 63 for a plaintext header.
+  // Only reserve it in unused padding. Other geometries and explicit layouts
+  // need independent placement evidence.
+  constexpr uint64_t kBackupBlock{63};
+  const bool s_ReserveBackup{p_BlockLayout == nullptr && p_Format == PFS_FORMAT_32_SIGNED && p_BasicBlockSize == 0x8000 && s_TotalBlocks == 96 && s_UsedBlocks <= kBackupBlock};
+  if (p_Layout != nullptr) {
+    *p_Layout = {s_UsedBlocks, s_ReserveBackup ? kBackupBlock : 0};
+  }
+
   // --- Generate PFS system metadata content ---------------------------------
   // The metadata files' content depends on the final block / inode counts,
   // which are now known. Each metadata file must fit in a single data block;
@@ -2558,6 +2567,10 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
     std::vector<unsigned char> s_BlkBitmapData(s_BlkBitmapSize, 0);
     for (uint64_t i{0}; i < s_UsedBlocks; ++i) {
       s_BlkBitmapData[i / 8] |= static_cast<unsigned char>(1u << (7 - (i % 8)));
+    }
+
+    if (s_ReserveBackup) {
+      s_BlkBitmapData[kBackupBlock / 8] |= static_cast<unsigned char>(1u << (7 - (kBackupBlock % 8)));
     }
 
     // badblk_bitmap: marks bad blocks. For a freshly-created save there are no
@@ -3183,6 +3196,11 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
   }
 
   // --- header_hash is left zeroed; it will be computed by the signing step in save_data::Encrypt(). ---
+
+  // Initialize the plaintext snapshot. Encrypt refreshes it after signing.
+  if (s_ReserveBackup) {
+    std::memmove(p_ImageData.data() + kBackupBlock * p_BasicBlockSize, p_ImageData.data(), p_BasicBlockSize);
+  }
 
   LOG(INFO) << "PFS image created: " << s_ImageSize << " bytes, " << s_TotalBlocks << " blocks";
   return true;

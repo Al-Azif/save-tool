@@ -1754,7 +1754,8 @@ void SaveDataController::Encrypt(const drogon::HttpRequestPtr &p_Req, std::funct
         AddLog(s_JobId, "Creating PFS image from uploaded files...", "info");
 
         std::vector<unsigned char> s_PfsImage;
-        if (!pfs::PfsCreateImage(s_InputDir, s_BasicBlockSize, s_Format, s_IsEncrypted, s_IsSigned, s_SdKeyVer, s_CryptSeed, s_NumBlocks, s_PfsImage)) {
+        pfs::PfsImageLayout s_Layout;
+        if (!pfs::PfsCreateImage(s_InputDir, s_BasicBlockSize, s_Format, s_IsEncrypted, s_IsSigned, s_SdKeyVer, s_CryptSeed, s_NumBlocks, s_PfsImage, &s_Layout)) {
           AddLog(s_JobId, "Failed to create PFS image", "error");
           std::lock_guard<std::mutex> s_Lock(m_JobsMtx);
           s_Job->status = "error";
@@ -1861,6 +1862,8 @@ void SaveDataController::Encrypt(const drogon::HttpRequestPtr &p_Req, std::funct
         // output state so Encrypt() performs in-place encryption.
         s_EncCtx.is_encrypted = s_IsEncrypted;
         s_EncCtx.is_signed = s_IsSigned;
+        s_EncCtx.used_block_count = s_Layout.used_block_count;
+        s_EncCtx.backup_block = s_Layout.backup_block;
 
         {
           std::lock_guard<std::mutex> s_Lock(m_JobsMtx);

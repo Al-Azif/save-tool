@@ -854,6 +854,12 @@ bool PfsSignAllBlocks(pfs_context &p_Ctx);
  */
 uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pfs_format p_Format);
 
+/** Allocation details for finalizing a freshly built sequential image. */
+struct PfsImageLayout {
+  uint64_t used_block_count{0}; /**< End of the contiguous allocation, exclusive. */
+  uint64_t backup_block{0};     /**< Reserved header block, or zero if absent. */
+};
+
 /*
  * @brief Creates a new PFS image from a directory tree on disk.
  *
@@ -885,9 +891,10 @@ uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicB
  *                           hard floor is always 96 blocks; values below 96
  *                           are silently raised to 96.
  * @param[out] p_ImageData   Populated PFS image buffer on success.
+ * @param[out] p_Layout      Optional allocation details for Encrypt().
  * @return true on success, false on any error.
  */
-bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData);
+bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, PfsImageLayout *p_Layout = nullptr);
 
 /*
  * @brief Overload that accepts custom inode assignments and directory
