@@ -2185,7 +2185,7 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
   // Signed-32 saves with 32 KiB blocks use ceil(total / 2) + 15.
   uint64_t s_BackupBlock{0};
   if (hasBackup) {
-    s_BackupBlock = (s_TotalBlocks + 1) / 2 + 15;
+    s_BackupBlock = PfsImageLayout::BackupBlock(s_TotalBlocks);
     LOG(INFO) << "PFS create: backup header at block " << s_BackupBlock;
     if (s_BackupBlock < s_FirstDataBlock) {
       LOG(ERROR) << "PFS backup overlaps inode table";

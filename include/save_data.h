@@ -5,11 +5,9 @@
  *     Core save-data decryption and encryption API.
  *
  * Description:
- *     Highest-level interface for working with save files. Orchestrates
- *     sealed_key, crypto, pfs, and sfo modules into decrypt and encrypt
- *     pipelines. Decrypt: sealed-key -> derive keys -> parse auth code ->
- *     decrypt PFS -> unpack files. Encrypt: derive keys -> repack PFS -> re-
- *     encrypt -> recompute signatures -> write output.
+ *     Coordinates the sealed-key, crypto and PFS modules. Decrypt checks
+ *     the save header before extracting files. Encrypt prepares metadata,
+ *     repacks and signs the image, then replaces the destination.
  *
  * Responsibilities:
  *     - Key derivation (GenerateCryptoKey and helpers)
@@ -50,8 +48,7 @@
 /*
  * @brief Byte offset of the auth-code block within the save file.
  *
- * The auth code always lives at 0x7F90 bytes from the start of the save image,
- * just before the final padding / trailer.
+ * The 0x70-byte record ends at offset 0x8000 in the first save block.
  */
 #define SD_AUTH_CODE_OFFSET 0x7F90
 
@@ -64,9 +61,7 @@ namespace save_data {
 /*
  * @brief Minimum acceptable save-file size in bytes (~3 MiB).
  *
- * Saves smaller than this cannot contain a valid PFS image. The value comes
- * from 96 sealed-key blocks x 32 KiB basic-block-size, which is the smallest
- * viable geometry.
+ * The standard save layout uses at least 96 blocks of 32 KiB each.
  */
 inline constexpr size_t c_MinSaveSize_{96 * 32768};
 
@@ -77,14 +72,12 @@ inline constexpr size_t c_MinSaveSize_{96 * 32768};
 /*
  * @brief Authenticated information embedded inside the auth-code block.
  *
- * Contains two independent SHA-256 hashes of the PFS super-block header and a
- * monotonically increasing copy counter. The two hashes cover different sub-
- * ranges of the header; both must match for the save to be accepted.
+ * The writer stores the finalized PFS header hash in both slots.
  */
 typedef struct {
-  uint8_t pfs_hdr_hash1[PFS_HASH_SIZE]; /**< SHA-256 of PFS header region 1. */
-  uint8_t pfs_hdr_hash2[PFS_HASH_SIZE]; /**< SHA-256 of PFS header region 2. */
-  uint64_t copy_ctr;                    /**< Copy counter (incremented on every save). */
+  uint8_t pfs_hdr_hash1[PFS_HASH_SIZE]; /**< PFS header hash slot 1. */
+  uint8_t pfs_hdr_hash2[PFS_HASH_SIZE]; /**< PFS header hash slot 2. */
+  uint64_t copy_ctr;                    /**< Stored copy counter. */
   uint64_t padding;                     /**< Explicit padding to reach SD_AUTH_CODE_INFO_STRUCT_SIZE. */
 } sd_auth_code_info;
 
@@ -106,6 +99,9 @@ typedef struct {
   };
 } sd_auth_code;
 
+static_assert(sizeof(sd_auth_code_info) == SD_AUTH_CODE_INFO_STRUCT_SIZE);
+static_assert(sizeof(sd_auth_code) == 0x70);
+
 // ============================================================================
 // Encrypt context
 // ============================================================================
@@ -126,19 +122,19 @@ typedef struct encrypt_context {
   std::vector<unsigned char> enc_data_key;  /**< AES-XTS data key (first half). */
   std::vector<unsigned char> sig_hmac_key;  /**< HMAC-SHA-256 key for PFS header signing. */
   std::vector<unsigned char> hdr_sig_key;   /**< Header signature key (needed when `sd_key_ver > 2`). */
-  bool is_encrypted;                        /**< Whether data blocks are AES-XTS encrypted. */
-  bool is_signed;                           /**< Whether inodes carry per-block digests. */
-  pfs::pfs_format format;                   /**< PFS inode format (32/64, plain/signed). */
-  uint32_t basic_block_size;                /**< Native block size of the PFS image. */
-  uint32_t sd_key_ver;                      /**< Save-data key version from the PFS super-block. */
+  bool is_encrypted{};                        /**< Whether data blocks are AES-XTS encrypted. */
+  bool is_signed{};                           /**< Whether inodes carry per-block digests. */
+  pfs::pfs_format format{};                   /**< PFS inode format (32/64, plain/signed). */
+  uint32_t basic_block_size{};                /**< Native block size of the PFS image. */
+  uint32_t sd_key_ver{};                      /**< Save-data key version from the PFS super-block. */
   std::vector<unsigned char> open_psid;     /**< Open PSID to write into the PFS header (empty = keep original). */
-  int64_t copy_ctr;                         /**< Copy-counter override (-1 = keep original, >= 0 = use this value). */
-  uint32_t sealed_key_version;              /**< Sealed-key version override (0 = keep the version from the original). */
+  int64_t copy_ctr{-1};                     /**< Copy-counter override (-1 = keep original, >= 0 = use this value). */
+  uint32_t sealed_key_version{};              /**< Sealed-key version override (0 = keep the version from the original). */
   /** Exclusive upper bound for bulk encryption starting at block 1, before padding.
    * Zero selects all blocks. Signing may add more blocks afterwards. */
   uint64_t used_block_count{0};
   uint64_t backup_block{0};                 /**< Reserved block for a finalized header snapshot, or zero. */
-  bool skip_pack;                           /**< When true, skip PfsPackAll (data is already in the image). */
+  bool skip_pack{};                           /**< When true, skip PfsPackAll (data is already in the image). */
 } encrypt_context;
 
 // ============================================================================
@@ -148,14 +144,11 @@ typedef struct encrypt_context {
 /*
  * @brief Verify an Open PSID against the digest stored in a save-data image.
  *
- * This duplicates the digest-check portion of @c Decrypt so callers can
- * perform the check independently (for logging or pre-validation). A non-error
- * return value only means the header was parseable; the actual comparison
- * result is written to @p p_OutMatch if provided. `p_OutMatch` will be set to
- * `false` when no check was performed (empty PSID, bad size, or header
- * malformed.
+ * Compares plaintext metadata or the encrypted record of a complete save.
+ * A successful call reports the match separately through p_OutMatch.
  *
- * @param p_Input      Raw save file data.
+ * @param p_Data       Raw save file data.
+ * @param p_DataLen    Number of accessible bytes.
  * @param p_OpenPsid   Open PSID to verify (16 bytes).
  * @param[out] p_OutMatch  If non-null, receives the comparison result. Set to
  *                         false if no check was performed (empty/invalid PSID
@@ -169,10 +162,10 @@ bool VerifyOpenPsidDigest(const unsigned char *p_Data, size_t p_DataLen, const s
 // ============================================================================
 
 /*
- * @brief Low-level key derivation: HMAC-SHA-256( @p p_Key , @p p_Seed || @p p_Index ).
+ * @brief Low-level key derivation: HMAC-SHA-256( @p p_Key , @p p_Index (little-endian) || @p p_Seed ).
  *
  * This is the fundamental building block for deriving encryption and signing
- * keys from the PFS crypto seed. The index suffix selects which derived key is
+ * keys from the PFS crypto seed. The index prefix selects which derived key is
  * produced (e.g. index 1 -> encryption, index 2 -> signing).
  *
  * @param p_Key    Base key material (from the key store).
@@ -184,7 +177,7 @@ bool VerifyOpenPsidDigest(const unsigned char *p_Data, size_t p_DataLen, const s
 bool GenerateCryptoKey(const std::vector<unsigned char> &p_Key, const std::vector<unsigned char> &p_Seed, const uint32_t p_Index, std::vector<unsigned char> &p_Output);
 
 /*
- * @brief Derives the PFS encryption key (data + tweak) from the base key and seed.
+ * @brief Derives the PFS encryption key (tweak + data) from the base key and seed.
  *
  * Internally calls `GenerateCryptoKey` with a fixed encryption index.
  */
@@ -204,7 +197,8 @@ bool GenerateSigningKey(const std::vector<unsigned char> &p_Key, const std::vect
 /*
  * @brief Parses and decrypts the auth-code block from the raw save file.
  *
- * @param p_Input        Raw save file data.
+ * @param p_Data         Raw save file data.
+ * @param p_DataLen      Must include the complete 0x70-byte record.
  * @param[out] p_AuthInfo  Receives the decrypted auth-code info if present.
  * @param[out] p_HasAuthInfo  Set to true if a valid auth-code was found and
  *                            decrypted, false otherwise.
@@ -219,21 +213,13 @@ bool ParseAuthCode(const unsigned char *p_Data, size_t p_DataLen, sd_auth_code_i
 /*
  * @brief Decrypts a PS4 save file and extracts its contents to disk.
  *
- * Full pipeline:
- *   1. Validate sealed-key file.
- *   2. Derive encryption and signing keys from the PFS crypto seed.
- *   3. Verify the PFS header HMAC.
- *   4. Set up a PFS context and unpack every file to @p p_OutputDir.
- *   5. Optionally parse and log the auth-code block.
+ * Verify the PFS header hash before extraction. Versions above 2 also
+ * require a valid outer signature and a matching auth-code hash.
  *
- * @param p_Input      PFS image buffer (moved - caller must use std::move; the
- *                     buffer is consumed and left in a valid-but-unspecified
- *                     state). May be mmap-backed.
- * @param p_SealedKey  Raw sealed-key file (96 bytes).
+ * @param p_Input      PFS image, optionally backed by a private mapping.
+ * @param p_SealedKey  32 bytes of key material returned by sealed_key::Decrypt.
  * @param p_OutputDir  Directory to extract files into.
- * @param p_OpenPsid   Optional Open PSID (16 bytes) used for key derivation on
- *                     certain firmware versions. Pass an empty vector to use
- *                     the PSID embedded in the header.
+ * @param p_OpenPsid   Optional 16-byte Open PSID for diagnostic comparison.
  * @return true on success.
  */
 bool Decrypt(MappedBuffer &&p_Input, const std::vector<unsigned char> &p_SealedKey, const std::string &p_OutputDir, const std::vector<unsigned char> &p_OpenPsid = {});
@@ -242,12 +228,14 @@ bool Decrypt(MappedBuffer &&p_Input, const std::vector<unsigned char> &p_SealedK
  * @brief Encrypts / repacks a save file from modified on-disk files.
  *
  * Full pipeline:
- *   1. Pack the contents of @p p_InputDir back into the PFS image template
- *      stored in @p p_EncCtx.
- *   2. Re-encrypt data blocks (AES-XTS).
+ *   1. Encrypt allocated plaintext blocks when requested.
+ *   2. Pack files from p_InputDir unless skip_pack is set.
  *   3. Recompute the PFS header hashes and HMAC signature.
  *   4. Re-encrypt and update the auth-code block.
- *   5. Write the complete save file to @p p_OutputPath.
+ *   5. Atomically replace the output after writing the complete image.
+ *
+ * On failure the in-memory image may have been modified. Rebuild the context
+ * before retrying. The destination must be a regular file or a new path.
  *
  * @param p_EncCtx     Encryption context (modified in place).
  * @param p_InputDir   Directory containing the modified save files.
@@ -274,7 +262,9 @@ bool Encrypt(encrypt_context &p_EncCtx, const std::string &p_InputDir, const std
  *   4. Populates the encrypt_context so that Encrypt() can proceed.
  *
  * The caller is responsible for passing the raw key material to
- * CreateSealedKey() to produce the sealed-key file.
+ * CreateSealedKey() to produce the sealed-key file. The context defaults to
+ * encrypted output. Set used_block_count from PfsImageLayout to skip padding.
+ * On failure the image, context and raw key output are left unchanged.
  *
  * @param p_ImageData         PFS image (from pfs::PfsCreateImage()).
  * @param p_SdKeyVer          Save-data key version.

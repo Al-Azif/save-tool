@@ -872,6 +872,11 @@ uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicB
 
 /** Allocation details for finalizing a freshly built sequential image. */
 struct PfsImageLayout {
+  /** Sequential signed-32 saves with 32 KiB blocks round odd counts up. */
+  static constexpr uint64_t BackupBlock(uint64_t p_TotalBlocks) {
+    return p_TotalBlocks / 2 + p_TotalBlocks % 2 + 15;
+  }
+
   uint64_t used_block_count{0}; /**< End of allocated data, exclusive. Skip backup_block inside this range. */
   uint64_t backup_block{0};     /**< Reserved header block, or zero if absent. */
 };

@@ -1,1133 +1,549 @@
 /*
- * File: save_data.cc
- *
- * Summary:
- *     Save-data decryption and re-encryption pipeline.
- *
- * Description:
- *     Implements the top-level workflows for decrypting and re-encrypting
- *     save-data containers. Decrypt validates the PFS header, derives XTS/HMAC
- *     keys, verifies auth-code and Open-PSID digest, then extracts via
- *     PfsUnpackAll. Encrypt repacks files, re-encrypts blocks, recomputes
- *     signatures, and writes the output.
- *
- * Responsibilities:
- *     - Key derivation from sealed key and crypto seed
- *     - PFS header validation and HMAC verification
- *     - Auth-code parsing and re-encryption
- *     - Open-PSID digest verification and update
- *     - Full decrypt pipeline (Decrypt)
- *     - Full encrypt pipeline (Encrypt)
- *     - From-scratch save creation helpers
- *
- * Notes:
- *     Key derivation uses HMAC-SHA-256 with index 1 for encryption and index 2
- *     for signing. Block size is validated by power-of-two walk. The
- *     encrypt_context holds a full copy of image data for in-place
- *     modification.
+ * Offline save-data processing. PFS owns the block layout and file operations.
+ * This layer checks the save header and maintains its versioned metadata.
  */
 
 // Self
 #include "save_data.h"
 
 // C
+#include <stdlib.h>   // mkstemp
+#include <sys/stat.h> // fchmod, lstat, S_ISREG, stat
+#include <unistd.h>   // close, write
 
 // C++
-#include <algorithm> // std::copy
-#include <cstddef>   // size_t
-#include <cstdint>   // int64_t, uint32_t, uint64_t, uint8_t
-#include <cstring>   // std::memcmp, std::memmove, std::memset
-#include <exception> // std::exception
-#include <fstream>   // std::ofstream
-#include <ios>       // std::ios::binary, std::ios::out, std::ios::trunc
-#include <string>    // std::string
-#include <utility>   // std::move
-#include <vector>    // std::vector
+#include <algorithm>  // std::all_of, std::copy, std::fill_n, std::min
+#include <array>      // std::array
+#include <cerrno>     // EINTR, ENOENT, errno
+#include <cstddef>    // offsetof, size_t
+#include <cstdint>    // int64_t, uint32_t, uint64_t
+#include <cstdio>     // std::remove, std::rename
+#include <cstring>    // std::memcmp, std::memmove
+#include <filesystem> // std::filesystem::filesystem_error, std::filesystem::path
+#include <string>  // std::string, std::string::npos
+#include <utility> // std::move
+#include <vector>  // std::vector
 
 // Other libraries
-#include <glog/logging.h> // LOG, VLOG
-#include <openssl/rand.h> // RAND_bytes
+#include <glog/logging.h>   // LOG, PLOG
+#include <openssl/crypto.h> // CRYPTO_memcmp
+#include <openssl/rand.h>   // RAND_bytes
 
 // This Project's
-#include "common.h"        // Hex, HexDump
-#include "crypto.h"        // AesDecryptCbcCts, AesEncryptCbcCts, Cmac, HmacSha256
-#include "key_store.h"     // key_store::GetKeyData
+#include "common.h"        // Hex
+#include "crypto.h"        // AesDecryptCbcCts, AesEncryptCbcCts, c_Aes128KeySizeBytes_, c_Aes192KeySizeBytes_, c_Aes256KeySizeBytes_, Cmac, HmacSha256
+#include "key_store.h"     // key_store::TryGetKeyData
 #include "mapped_buffer.h" // MappedBuffer
-#include "pfs.h"           // KEYMGR_OPEN_PSID_SIZE, pfs::pfs_format, pfs::pfs_header, pfs::PfsInitializeContext, pfs::PfsMakeContext, pfs::PfsPackAll, pfs::PfsParseSuperRootDirectory, pfs::PfsSignAllBlocks, pfs::PfsUnpackAll, pfs::PfsWriteBlocks, pfs::sd_info_data, PFS_HASH_SIZE, PFS_MODE_ENCRYPTED_FLAG, PFS_MODE_FORMAT_MASK, PFS_MODE_SIGNED_FLAG
+#include "pfs.h"           // KEYMGR_OPEN_PSID_SIZE, pfs::pfs_context, pfs::pfs_header, pfs::PfsImageLayout::BackupBlock, pfs::PfsInitializeContext, pfs::PfsMakeContext, pfs::PfsPackAll, pfs::PfsParseSuperRootDirectory, pfs::PfsSignAllBlocks, pfs::PfsUnpackAll, pfs::PfsWriteBlocks, pfs::sd_info_data, PFS_HASH_SIZE, PFS_MODE_ENCRYPTED_FLAG
 #include "sealed_key.h"    // sealed_key::Encrypt
 
 // Banned
 #include "../external/banned/banned.h"
 
-// @brief AES key size used throughout the PS4 key-manager subsystem.
-#define KEYMGR_AES_KEY_SIZE 0x10
-
-// @brief Seed size used in the PS4 key-manager key-derivation function.
-#define KEYMGR_SEED_SIZE 0x10
-
-// @brief Expected length (bytes) of the encrypted portion of a sealed key.
-#define SEALED_KEY_ENCRYPTED_KEY_SIZE 0x20
-
 namespace save_data {
+namespace {
 
-// ============================================================================
-// Key derivation helpers
-// ============================================================================
+using Bytes = std::vector<unsigned char>;
+constexpr size_t c_KeySize{32};
+constexpr size_t c_BlockSize{16};
+constexpr uint64_t c_AuthMagic{0x459A9BBBC11A2B79}; // Little-endian representation of the on-disk magic.
+constexpr size_t c_AuthEnd{SD_AUTH_CODE_OFFSET + sizeof(sd_auth_code)};
+static_assert(c_AuthEnd == 0x8000);
+static_assert(offsetof(pfs::pfs_header, header_hash) == 0x380);
+static_assert(offsetof(pfs::pfs_header, info_data) == 0x3A0);
 
-/*
- * @brief Derives a cryptographic sub-key via HMAC-SHA-256.
- *
- * Constructs an input buffer of `index || seed` (little-endian index, followed
- * by the seed bytes) and HMACs it with @p p_Key. This is the PS4's standard
- * key-derivation pattern for save-data:
- *   - Index 1 -> encryption key (first 16 bytes = tweak key, next 16 = data
- *                key).
- *   - Index 2 -> signing key (all 32 bytes are the HMAC key).
- *
- * @param p_Key    Master key (expected 32 bytes = two AES-128 keys).
- * @param p_Seed   Crypt seed from the PFS header (expected 16 bytes).
- * @param p_Index  Derivation index: 1 for encryption, 2 for signing.
- * @param p_Output [out] 32-byte derived key.
- * @return true on success.
- */
-bool GenerateCryptoKey(const std::vector<unsigned char> &p_Key, const std::vector<unsigned char> &p_Seed, const uint32_t p_Index, std::vector<unsigned char> &p_Output) {
-  std::vector<unsigned char>().swap(p_Output);
-
-  if (p_Key.size() != 0x20) {
-    LOG(ERROR) << "Invalid key size";
-    LOG(ERROR) << "  Expected: " << Hex(KEYMGR_SEED_SIZE * 2);
-    LOG(ERROR) << "  Actual:   " << Hex(p_Key.size());
+template <typename... Index>
+bool LoadKey(Bytes &p_Result, const char *p_Name, Index... p_Index) {
+  auto s_Key{key_store::TryGetKeyData("SAVE_DATA", p_Name, p_Index...)};
+  if (!s_Key || s_Key->empty()) {
+    LOG(ERROR) << "Missing save-data key " << p_Name;
     return false;
   }
-
-  if (p_Seed.size() != 0x10) {
-    LOG(ERROR) << "Invalid seed size";
-    LOG(ERROR) << "  Expected: " << Hex(KEYMGR_SEED_SIZE);
-    LOG(ERROR) << "  Actual:   " << Hex(p_Seed.size());
-    return false;
-  }
-
-  if (p_Index != 1 && p_Index != 2) {
-    LOG(ERROR) << "Invalid index";
-    LOG(ERROR) << "  Expected: 1 or 2";
-    LOG(ERROR) << "  Actual:   " << p_Index;
-    return false;
-  }
-
-  // Build the derivation input: little-endian index followed by the seed.
-  std::vector<unsigned char> s_Temp(sizeof(p_Index) + KEYMGR_SEED_SIZE, '\0');
-  for (size_t i{0}; i < sizeof(p_Index); i++) {
-    s_Temp[i] = p_Index >> (i * 8);
-  }
-  std::copy(p_Seed.begin(), p_Seed.begin() + KEYMGR_SEED_SIZE, s_Temp.begin() + sizeof(p_Index));
-
-  return HmacSha256(p_Key.data(), p_Key.size(), s_Temp.data(), s_Temp.size(), p_Output);
+  p_Result = std::move(*s_Key);
+  return true;
 }
 
-/*
- * @brief Derives the encryption key (index 1) from the image key and seed.
- *
- * Convenience wrapper around GenerateCryptoKey(). The returned 32-byte key is
- * split by the caller: bytes [0..15] -> tweak key, [16..31] -> data key.
- */
-bool GenerateEncryptionKey(const std::vector<unsigned char> &p_Key, const std::vector<unsigned char> &p_Seed, std::vector<unsigned char> &p_Output) {
+bool ValidAesKey(const Bytes &p_Key) {
+  return p_Key.size() == c_Aes128KeySizeBytes_ || p_Key.size() == c_Aes192KeySizeBytes_ || p_Key.size() == c_Aes256KeySizeBytes_;
+}
+
+bool LoadCipher(Bytes &p_Key, Bytes &p_Iv, const uint32_t *p_Version) {
+  const bool s_Loaded{p_Version ? LoadKey(p_Key, "CONTENT_KEY", *p_Version) && LoadKey(p_Iv, "CONTENT_IV") : LoadKey(p_Key, "HDR_DATA_KEY") && LoadKey(p_Iv, "HDR_DATA_IV")};
+  if (!s_Loaded || !ValidAesKey(p_Key) || p_Iv.size() != c_BlockSize) {
+    LOG(ERROR) << "Invalid save-data cipher key or IV";
+    return false;
+  }
+  return true;
+}
+
+bool DeriveKeys(const Bytes &p_ImageKey, const pfs::pfs_header &p_Header, Bytes &p_Tweak, Bytes &p_Data, Bytes &p_Signing) {
+  const Bytes s_Seed(p_Header.crypt_seed, p_Header.crypt_seed + sizeof(p_Header.crypt_seed));
+  Bytes s_Pair;
+  if (!GenerateEncryptionKey(p_ImageKey, s_Seed, s_Pair) || !GenerateSigningKey(p_ImageKey, s_Seed, p_Signing)) {
+    LOG(ERROR) << "Unable to derive PFS keys";
+    return false;
+  }
+  p_Tweak.assign(s_Pair.begin(), s_Pair.begin() + c_BlockSize);
+  p_Data.assign(s_Pair.begin() + c_BlockSize, s_Pair.end());
+  return true;
+}
+
+bool Initialize(pfs::pfs_context &p_Ctx) {
+  if (!pfs::PfsInitializeContext(p_Ctx)) {
+    return false;
+  }
+  const auto &s_Header{*p_Ctx.header};
+  // A save is a standalone image. The general PFS reader also accepts
+  // embeddings with trailing blocks. Never multiply an untrusted block count.
+  if (s_Header.data_block_count != p_Ctx.data.size() / p_Ctx.basic_block_size || (s_Header.sd_key_ver > 2 && p_Ctx.basic_block_size < c_AuthEnd)) {
+    LOG(ERROR) << "Invalid save geometry for block size " << Hex(p_Ctx.basic_block_size);
+    return false;
+  }
+  return true;
+}
+
+bool HeaderHash(const pfs::pfs_header &p_Header, const Bytes &p_Key, Bytes &p_Result) {
+  // The hash covers a complete header with the hash and both trailing
+  // metadata fields cleared. Preserve every byte preceding the hash.
+  std::array<unsigned char, sizeof(pfs::pfs_header)> s_Buffer{};
+  std::memmove(s_Buffer.data(), &p_Header, offsetof(pfs::pfs_header, header_hash));
+  return HmacSha256(p_Key.data(), p_Key.size(), s_Buffer.data(), s_Buffer.size(), p_Result) && p_Result.size() == PFS_HASH_SIZE;
+}
+
+bool HeaderSignature(const pfs::pfs_header &p_Header, const Bytes &p_Key, Bytes &p_Result) {
+  return !p_Key.empty() && HmacSha256(p_Key.data(), p_Key.size(), reinterpret_cast<const unsigned char *>(&p_Header), offsetof(pfs::pfs_header, bottom_signature), p_Result) && p_Result.size() == PFS_HASH_SIZE;
+}
+
+bool DecodeAuth(const unsigned char *p_Data, size_t p_Size, sd_auth_code &p_Record, sd_auth_code_info &p_Info, bool &p_Present, Bytes &p_Key) {
+  p_Present = false;
+  if (!p_Data || p_Size < c_AuthEnd) {
+    LOG(ERROR) << "Missing or truncated auth-code record";
+    return false;
+  }
+  const auto *s_Start{p_Data + SD_AUTH_CODE_OFFSET};
+  if (std::all_of(s_Start, s_Start + sizeof(p_Record), [](unsigned char p_Byte) { return p_Byte == 0; })) {
+    return true;
+  }
+  std::memmove(&p_Record, s_Start, sizeof(p_Record));
+  if (p_Record.magic != c_AuthMagic || p_Record.version_major > 1 || p_Record.version_minor > 1) {
+    LOG(ERROR) << "Invalid auth-code magic or unsupported version";
+    return false;
+  }
+  Bytes s_Plain;
+  if (!LoadKey(p_Key, "AUTH_CODE_KEY") || AesDecryptCbcCts(p_Key.data(), p_Key.size(), p_Record.iv, s_Start + offsetof(sd_auth_code, data), sizeof(p_Info), s_Plain) != sizeof(p_Info)) {
+    LOG(ERROR) << "Unable to decode auth-code metadata";
+    return false;
+  }
+  std::memmove(&p_Info, s_Plain.data(), sizeof(p_Info));
+  p_Present = true;
+  return true;
+}
+
+bool DecodeInfo(pfs::sd_info_data &p_Info, const Bytes &p_Key, const Bytes &p_Iv) {
+  Bytes s_Plain;
+  if (AesDecryptCbcCts(p_Key.data(), p_Key.size(), p_Iv.data(), reinterpret_cast<const unsigned char *>(&p_Info), sizeof(p_Info), s_Plain) != sizeof(p_Info)) {
+    LOG(ERROR) << "Unable to decode save header information";
+    return false;
+  }
+  std::memmove(&p_Info, s_Plain.data(), sizeof(p_Info));
+  return true;
+}
+
+bool PsidDigest(const Bytes &p_Psid, Bytes &p_Digest) {
+  Bytes s_Key;
+  return p_Psid.size() == KEYMGR_OPEN_PSID_SIZE && LoadKey(s_Key, "OPEN_PSID_SIG_KEY") && Cmac(s_Key.data(), s_Key.size(), p_Psid.data(), p_Psid.size(), p_Digest) && p_Digest.size() == sizeof(pfs::sd_info_data::open_psid_digest);
+}
+
+} // namespace
+
+bool GenerateCryptoKey(const Bytes &p_Key, const Bytes &p_Seed, uint32_t p_Index, Bytes &p_Output) {
+  if (p_Key.size() != c_KeySize || p_Seed.size() != c_BlockSize || (p_Index != 1 && p_Index != 2)) {
+    LOG(ERROR) << "Invalid save key parameters, key size " << p_Key.size() << ", seed size " << p_Seed.size() << ", index " << p_Index;
+    p_Output.clear();
+    return false;
+  }
+  // Both supported indices fit in the first byte of a little-endian word.
+  std::array<unsigned char, sizeof(p_Index) + c_BlockSize> s_Input{};
+  s_Input[0] = static_cast<unsigned char>(p_Index);
+  std::copy(p_Seed.begin(), p_Seed.end(), s_Input.begin() + sizeof(p_Index));
+  Bytes s_Result;
+  if (!HmacSha256(p_Key.data(), p_Key.size(), s_Input.data(), s_Input.size(), s_Result) || s_Result.size() != c_KeySize) {
+    p_Output.clear();
+    return false;
+  }
+  p_Output = std::move(s_Result);
+  return true;
+}
+
+bool GenerateEncryptionKey(const Bytes &p_Key, const Bytes &p_Seed, Bytes &p_Output) {
   return GenerateCryptoKey(p_Key, p_Seed, 1, p_Output);
 }
 
-/*
- * @brief Derives the HMAC signing key (index 2) from the image key and seed.
- *
- * Convenience wrapper around GenerateCryptoKey(). The full 32-byte output is
- * used directly as the HMAC-SHA-256 key for signature verification /
- * generation.
- */
-bool GenerateSigningKey(const std::vector<unsigned char> &p_Key, const std::vector<unsigned char> &p_Seed, std::vector<unsigned char> &p_Output) {
+bool GenerateSigningKey(const Bytes &p_Key, const Bytes &p_Seed, Bytes &p_Output) {
   return GenerateCryptoKey(p_Key, p_Seed, 2, p_Output);
 }
 
-// ============================================================================
-// Auth-code parsing
-// ============================================================================
-
-/*
- * @brief Parses and decrypts the auth-code block from a save-data buffer.
- *
- * The auth-code is an encrypted block located at a fixed offset
- * (SD_AUTH_CODE_OFFSET) within the save-data image. It contains:
- *   - Magic value (0x792B1AC1BB9B9A45) for validation.
- *   - Version fields (must be <= 1.1).
- *   - Encrypted payload (`sd_auth_code_info`), decrypted here with
- *     AUTH_CODE_KEY via AES-CBC-CTS.
- *
- * The decrypted info contains PFS header hashes, the copy counter, and
- * other metadata used to verify save integrity.
- *
- * @param p_Input      Full save-data buffer.
- * @param p_AuthInfo   [out] Decrypted auth-code info structure.
- * @param p_HasAuthInfo [out] Set to true if an auth-code was found and parsed;
- *                      false otherwise.
- * @return true on success (or if no auth-code is present).
- */
 bool ParseAuthCode(const unsigned char *p_Data, size_t p_DataLen, sd_auth_code_info *p_AuthInfo, bool &p_HasAuthInfo) {
   p_HasAuthInfo = false;
-
-  if (p_DataLen < SD_AUTH_CODE_OFFSET + sizeof(*p_AuthInfo)) {
-    LOG(ERROR) << "Input file size is too small to be valid (" << p_DataLen << " bytes)";
+  if (!p_AuthInfo) {
     return false;
   }
-
-  const sd_auth_code *s_AuthCode{reinterpret_cast<const sd_auth_code *>(p_Data + SD_AUTH_CODE_OFFSET)};
-
-  // Validate auth-code magic (stored as big-endian on disk).
-  const uint64_t s_AuthCodeMagic{__builtin_bswap64(0x792B1AC1BB9B9A45)}; // Endian swapped
-  if (std::memcmp(&s_AuthCode->magic, &s_AuthCodeMagic, sizeof(s_AuthCode->magic)) != 0) {
-    // sd_key_ver <= 2 saves do not have an auth code block at all; the entire
-    // region is zeroed. Treat an all-zero magic as a normal "no auth code
-    // present" condition rather than an error.
-    const uint64_t s_Zero{0};
-    if (std::memcmp(&s_AuthCode->magic, &s_Zero, sizeof(s_AuthCode->magic)) == 0) {
-      VLOG(1) << "No auth code present (magic is zero)";
-      return true;
-    }
-    LOG(ERROR) << "Invalid auth code magic";
-    LOG(ERROR) << "  Expected: " << Hex(__builtin_bswap64(s_AuthCodeMagic));
-    LOG(ERROR) << "  Actual:   " << Hex(__builtin_bswap64(s_AuthCode->magic));
-    return false;
-  }
-
-  p_HasAuthInfo = true;
-
-  // Version check - only versions up to 1.1 are supported.
-  if (s_AuthCode->version_major > 1 || s_AuthCode->version_minor > 1) {
-    LOG(ERROR) << "Unsupported auth code version(s)";
-    LOG(ERROR) << "  Expected:";
-    LOG(ERROR) << "    Major: <=1";
-    LOG(ERROR) << "    Minor: <=1";
-    LOG(ERROR) << "  Actual:";
-    LOG(ERROR) << "    Major: " << s_AuthCode->version_major;
-    LOG(ERROR) << "    Minor: " << s_AuthCode->version_minor;
-    return false;
-  }
-
-  // Retrieve the auth-code decryption key from the key store.
-  std::vector<unsigned char> s_AuthCodeKey;
-  try {
-    s_AuthCodeKey = key_store::GetKeyData("SAVE_DATA", "AUTH_CODE_KEY");
-  } catch (const std::exception &e) {
-    LOG(ERROR) << "Failed to retrieve AUTH_CODE_KEY: " << e.what();
-    return false;
-  }
-  VLOG(3) << "AUTH_CODE_KEY:\n" << HexDump(s_AuthCodeKey.data(), s_AuthCodeKey.size());
-
-  if (s_AuthCodeKey.empty()) { // Should be caught by exception, this should technically never be reached
-    LOG(ERROR) << "Retrieved AUTH_CODE_KEY is empty.";
-    return false;
-  }
-
-  // Decrypt the auth-code payload (AES-CBC-CTS).
-  std::vector<unsigned char> s_Output;
-  if (AesDecryptCbcCts(s_AuthCodeKey.data(), s_AuthCodeKey.size(), s_AuthCode->iv, s_AuthCode->data, sizeof(s_AuthCode->data), s_Output) != sizeof(s_AuthCode->data)) {
-    LOG(ERROR) << "Unable to decrypt auth code info";
-    return false;
-  }
-  std::memmove(p_AuthInfo, s_Output.data(), sizeof(*p_AuthInfo));
-
-  return true;
+  *p_AuthInfo = {};
+  sd_auth_code s_Record{};
+  Bytes s_Key;
+  return DecodeAuth(p_Data, p_DataLen, s_Record, *p_AuthInfo, p_HasAuthInfo, s_Key);
 }
 
-// ============================================================================
-// Helper implementations
-// ============================================================================
-
-bool VerifyOpenPsidDigest(const unsigned char *p_Data, size_t p_DataLen, const std::vector<unsigned char> &p_OpenPsid, bool *p_OutMatch) {
+bool VerifyOpenPsidDigest(const unsigned char *p_Data, size_t p_DataLen, const Bytes &p_OpenPsid, bool *p_OutMatch) {
   if (p_OutMatch) {
     *p_OutMatch = false;
   }
-
-  if (p_DataLen < sizeof(pfs::pfs_header)) {
+  if (!p_Data || p_DataLen < sizeof(pfs::pfs_header)) {
     return false;
   }
-
-  // We'll work on a local copy of the header's info_data block since it may
-  // need to be decrypted later. Do *not* alter the caller's buffer.
-  const pfs::pfs_header *s_HeaderPtr = reinterpret_cast<const pfs::pfs_header *>(p_Data);
-  pfs::sd_info_data s_InfoData;
-  std::memmove(&s_InfoData, &s_HeaderPtr->info_data, sizeof(s_InfoData));
-
-  // No PSID provided is not an error; simply report no match.
-  if (p_OpenPsid.empty()) {
-    return true;
-  }
-
   if (p_OpenPsid.size() != KEYMGR_OPEN_PSID_SIZE) {
-    // Size mismatch - caller may want to log this as a warning but it's not
-    // treated as a crypto failure.
     return true;
   }
-
-  // Compute the CMAC up front so we can compare against the header directly.
-  std::vector<unsigned char> s_SigKey;
-  try {
-    s_SigKey = key_store::GetKeyData("SAVE_DATA", "OPEN_PSID_SIG_KEY");
-  } catch (const std::exception &e) {
-    LOG(ERROR) << "Failed to retrieve OPEN_PSID_SIG_KEY: " << e.what();
+  Bytes s_Digest;
+  if (!PsidDigest(p_OpenPsid, s_Digest)) {
     return false;
   }
-  VLOG(3) << "OPEN_PSID_SIG_KEY:\n" << HexDump(s_SigKey.data(), s_SigKey.size());
-
-  if (s_SigKey.empty()) { // Should be caught by exception, this should technically never be reached
-    LOG(ERROR) << "Retrieved OPEN_PSID_SIG_KEY is empty.";
-    return false;
-  }
-
-  std::vector<unsigned char> s_Hash;
-  if (!Cmac(s_SigKey.data(), s_SigKey.size(), p_OpenPsid.data(), p_OpenPsid.size(), s_Hash)) {
-    return false;
-  }
-
-  // Fast path: if the header already contains the plaintext digest we can
-  // answer immediately. This handles the case where the caller has already
-  // decrypted `info_data` (e.g. the Decrypt() pipeline) and avoids performing
-  // a redundant decryption below.
-  if (std::memcmp(s_Hash.data(), s_HeaderPtr->info_data.open_psid_digest, s_Hash.size()) == 0) {
-    if (p_OutMatch) {
-      *p_OutMatch = true;
+  pfs::sd_info_data s_Info{};
+  std::memmove(&s_Info, p_Data + offsetof(pfs::pfs_header, info_data), sizeof(s_Info));
+  bool s_Match{CRYPTO_memcmp(s_Digest.data(), s_Info.open_psid_digest, s_Digest.size()) == 0};
+  if (!s_Match && p_DataLen >= c_AuthEnd) {
+    sd_auth_code_info s_Auth{};
+    bool s_Present{};
+    if (!ParseAuthCode(p_Data, p_DataLen, &s_Auth, s_Present)) {
+      return false;
     }
-    return true;
-  }
-
-  // Digest did not match the plaintext value in the header. We may be able to
-  // recover a plaintext digest by decrypting the info_data block that is
-  // sometimes stored inside a valid auth-code. Parsing the auth-code is not
-  // fatal; if parsing fails we simply treat the situation as "no auth code"
-  // and report a mismatch.
-  bool s_Match{false};
-  sd_auth_code_info s_AuthInfo; // Will only be consulted if s_HasAuth becomes true
-  bool s_HasAuth{false};
-
-  if (ParseAuthCode(p_Data, p_DataLen, &s_AuthInfo, s_HasAuth) && s_HasAuth) {
-    // Decrypt the info_data block using the HDR_DATA_KEY/IV pair. This is the
-    // same logic used by Decrypt() earlier in the pipeline. Any failure during
-    // decryption leaves `match` set to false.
-    std::vector<unsigned char> s_HeaderDataKey;
-    try {
-      s_HeaderDataKey = key_store::GetKeyData("SAVE_DATA", "HDR_DATA_KEY");
-    } catch (const std::exception &e) {
-      s_HeaderDataKey.clear();
-    }
-
-    std::vector<unsigned char> s_HeaderDataIv;
-    try {
-      s_HeaderDataIv = key_store::GetKeyData("SAVE_DATA", "HDR_DATA_IV");
-    } catch (const std::exception &e) {
-      s_HeaderDataIv.clear();
-    }
-
-    if (!s_HeaderDataKey.empty() && !s_HeaderDataIv.empty()) {
-      std::vector<unsigned char> s_Decrypted;
-      if (AesDecryptCbcCts(s_HeaderDataKey.data(), s_HeaderDataKey.size(), s_HeaderDataIv.data(), reinterpret_cast<unsigned char *>(&s_InfoData), sizeof(s_InfoData), s_Decrypted) == sizeof(s_InfoData)) {
-        std::memmove(&s_InfoData, s_Decrypted.data(), sizeof(s_InfoData));
-        s_Match = (std::memcmp(s_Hash.data(), s_InfoData.open_psid_digest, s_Hash.size()) == 0);
+    if (s_Present) {
+      Bytes s_Key, s_Iv;
+      if (!LoadCipher(s_Key, s_Iv, nullptr) || !DecodeInfo(s_Info, s_Key, s_Iv)) {
+        return false;
       }
+      s_Match = CRYPTO_memcmp(s_Digest.data(), s_Info.open_psid_digest, s_Digest.size()) == 0;
     }
   }
-
   if (p_OutMatch) {
     *p_OutMatch = s_Match;
   }
-
   return true;
 }
 
-// ============================================================================
-// Decryption pipeline
-// ============================================================================
-
-/*
- * @brief Decrypts a PS4 save-data container and extracts its files.
- *
- * High-level workflow:
- *   1. Validate the PFS header magic and image size.
- *   2. Retrieve the content key and IV from the key store (indexed by
- *      `sd_key_ver` from the PFS header).
- *   3. Decrypt the sealed key -> image key, then derive the XTS encryption and
- *      HMAC signing sub-keys.
- *   4. Optionally verify the header signature (for key versions > 2).
- *   5. Parse and optionally verify the auth-code block (Open-PSID digest, PFS
- *      header hashes, copy counter, ShellUI PAID).
- *   6. Set up the PFS context (format, block sizes, encryption state).
- *   7. Parse the super-root directory to find the user-root inode.
- *   8. Extract all files via pfs::PfsUnpackAll().
- *
- * @param p_Input     Raw save-data image (PFS container).
- * @param p_SealedKey Decrypted sealed key (32 bytes).
- * @param p_OutputDir Directory to extract files into.
- * @param p_OpenPsid  Optional Open PSID for digest verification.
- * @return true on success.
- */
-bool Decrypt(MappedBuffer &&p_Input, const std::vector<unsigned char> &p_SealedKey, const std::string &p_OutputDir, const std::vector<unsigned char> &p_OpenPsid) {
-  if (p_Input.size() < sizeof(pfs::pfs_header)) {
-    LOG(ERROR) << "Input file size is too small to be valid. (" << p_Input.size() << " bytes)";
+bool Decrypt(MappedBuffer &&p_Input, const Bytes &p_SealedKey, const std::string &p_OutputDir, const Bytes &p_OpenPsid) try {
+  if (p_Input.size() < sizeof(pfs::pfs_header) || p_SealedKey.size() != c_KeySize || p_OutputDir.empty() || p_OutputDir.find('\0') != std::string::npos) {
+    LOG(ERROR) << "Invalid save image, key material or extraction path";
     return false;
   }
-
-  if (p_SealedKey.size() != SEALED_KEY_ENCRYPTED_KEY_SIZE) {
-    LOG(ERROR) << "Invalid sealed key size";
-    LOG(ERROR) << "  Expected: " << Hex(SEALED_KEY_ENCRYPTED_KEY_SIZE);
-    LOG(ERROR) << "  Actual:   " << Hex(p_SealedKey.size());
+  auto s_Ctx{pfs::PfsMakeContext(p_Input)};
+  const auto &s_Header{*s_Ctx.header};
+  Bytes s_Key, s_Iv, s_ImageKey;
+  if (!LoadCipher(s_Key, s_Iv, &s_Header.sd_key_ver) || AesDecryptCbcCts(s_Key.data(), s_Key.size(), s_Iv.data(), p_SealedKey.data(), p_SealedKey.size(), s_ImageKey) != c_KeySize) {
+    LOG(ERROR) << "Cannot decode save image key";
     return false;
   }
-
-  pfs::pfs_header *s_Header{reinterpret_cast<pfs::pfs_header *>(p_Input.data())};
-
-  // --- PFS header magic validation ------------------------------------------
-  const uint64_t s_PfsMagic{__builtin_bswap64(0x0B2A330100000000)}; // Endian swapped
-  if (std::memcmp(&s_Header->magic, &s_PfsMagic, sizeof(s_Header->magic)) != 0) {
-    LOG(ERROR) << "Invalid PFS magic";
-    LOG(ERROR) << "  Expected: " << Hex(__builtin_bswap64(s_PfsMagic));
-    LOG(ERROR) << "  Actual:   " << Hex(__builtin_bswap64(s_Header->magic));
+  if (!DeriveKeys(s_ImageKey, s_Header, s_Ctx.enc_tweak_key, s_Ctx.enc_data_key, s_Ctx.sig_hmac_key) || !Initialize(s_Ctx)) {
+    LOG(ERROR) << "Unable to initialize save for extraction";
     return false;
   }
-
-  // TODO: This is being rounded up? Page size?
-  if (s_Header->data_block_count * s_Header->basic_block_size != p_Input.size()) {
-    LOG(ERROR) << "Invalid input file size";
-    LOG(ERROR) << "  Expected: " << s_Header->data_block_count * s_Header->basic_block_size << " bytes";
-    LOG(ERROR) << "  Actual:   " << p_Input.size() << " bytes";
+  Bytes s_Hash;
+  if (!HeaderHash(s_Header, s_Ctx.sig_hmac_key, s_Hash) || CRYPTO_memcmp(s_Hash.data(), s_Header.header_hash, PFS_HASH_SIZE) != 0) {
+    LOG(ERROR) << "PFS header hash mismatch";
     return false;
   }
-
-  // --- Key retrieval and derivation -----------------------------------------
-
-  // Retrieve the per-firmware content key for this save's sd_key_ver.
-  std::vector<unsigned char> s_ContentKey;
-  try {
-    s_ContentKey = key_store::GetKeyData("SAVE_DATA", "CONTENT_KEY", s_Header->sd_key_ver);
-  } catch (const std::exception &e) {
-    // TODO: This message isn't always the reason why we got here
-    LOG(ERROR) << "Content key index out of range (Index: " << s_Header->sd_key_ver << ")";
-    LOG(ERROR) << "  This could be a new, missing, or mislabeled key... or a corrupt save file";
-    return false;
-  }
-  VLOG(3) << "s_ContentKey:\n" << HexDump(s_ContentKey.data(), s_ContentKey.size());
-
-  if (s_ContentKey.empty()) { // Should be caught by exception, this should technically never be reached
-    LOG(ERROR) << "Retrieved CONTENT_KEY is empty.";
-    return false;
-  }
-
-  std::vector<unsigned char> s_ContentIV;
-  try {
-    s_ContentIV = key_store::GetKeyData("SAVE_DATA", "CONTENT_IV");
-  } catch (const std::exception &e) {
-    LOG(ERROR) << "Failed to retrieve CONTENT_IV: " << e.what();
-    return false;
-  }
-  VLOG(3) << "s_ContentIV:\n" << HexDump(s_ContentIV.data(), s_ContentIV.size());
-
-  if (s_ContentIV.empty()) { // Should be caught by exception, this should technically never be reached
-    LOG(ERROR) << "Retrieved CONTENT_IV is empty.";
-    return false;
-  }
-
-  std::vector<unsigned char> s_Seed;
-  std::vector<unsigned char> s_ImageKey;
-  std::vector<unsigned char> s_MKey{p_SealedKey};
-  std::vector<unsigned char> s_EncTweakKey;
-  std::vector<unsigned char> s_EncDataKey;
-  std::vector<unsigned char> s_SigHmacKey;
-
-  // Copy the crypt seed from the PFS header.
-  s_Seed.insert(s_Seed.begin(), s_Header->crypt_seed, s_Header->crypt_seed + sizeof(s_Header->crypt_seed));
-
-  // Decrypt the sealed key -> image key.
-  if (AesDecryptCbcCts(s_ContentKey.data(), s_ContentKey.size(), s_ContentIV.data(), s_MKey.data(), s_MKey.size(), s_ImageKey) != s_MKey.size()) {
-    LOG(ERROR) << "Unable to decrypt image key";
-    return false;
-  }
-
-  // Derive the encryption sub-keys (index 1).
-  std::vector<unsigned char> s_TempKey;
-  if (!GenerateEncryptionKey(s_ImageKey, s_Seed, s_TempKey)) {
-    LOG(ERROR) << "Unable to generate decryption keys";
-    return false;
-  }
-  // First half -> tweak key; second half -> data key.
-  s_EncTweakKey.insert(s_EncTweakKey.begin(), s_TempKey.begin(), s_TempKey.begin() + KEYMGR_AES_KEY_SIZE);
-  s_EncDataKey.insert(s_EncDataKey.begin(), s_TempKey.begin() + KEYMGR_AES_KEY_SIZE, s_TempKey.begin() + KEYMGR_AES_KEY_SIZE * 2);
-
-  // Derive the HMAC signing key (index 2).
-  if (!GenerateSigningKey(s_ImageKey, s_Seed, s_TempKey)) {
-    LOG(ERROR) << "Unable to generate signing key";
-    return false;
-  }
-  s_SigHmacKey.insert(s_SigHmacKey.begin(), s_TempKey.begin(), s_TempKey.end());
-
-  VLOG(3) << "s_Seed:\n" << HexDump(s_Seed.data(), s_Seed.size());
-  VLOG(3) << "s_ImageKey:\n" << HexDump(s_ImageKey.data(), s_ImageKey.size());
-  VLOG(3) << "s_MKey:\n" << HexDump(s_MKey.data(), s_MKey.size());
-  VLOG(3) << "s_EncTweakKey:\n" << HexDump(s_EncTweakKey.data(), s_EncTweakKey.size());
-  VLOG(3) << "s_EncDataKey:\n" << HexDump(s_EncDataKey.data(), s_EncDataKey.size());
-  VLOG(3) << "s_SigHmacKey:\n" << HexDump(s_SigHmacKey.data(), s_SigHmacKey.size());
-
-  // --- Header signature verification (key versions > 2) ---------------------
-  if (s_Header->sd_key_ver > 2) {
-    std::vector<unsigned char> s_HdrSigKey;
-    try {
-      s_HdrSigKey = key_store::GetKeyData("SAVE_DATA", "HDR_SIG_KEY");
-    } catch (const std::exception &e) {
-      LOG(ERROR) << "Failed to retrieve HDR_SIG_KEY: " << e.what();
+  if (s_Header.sd_key_ver > 2) {
+    Bytes s_SigningKey, s_Signature;
+    if (!LoadKey(s_SigningKey, "HDR_SIG_KEY") || !HeaderSignature(s_Header, s_SigningKey, s_Signature) || CRYPTO_memcmp(s_Signature.data(), s_Header.bottom_signature, PFS_HASH_SIZE) != 0) {
+      LOG(ERROR) << "Save header signature verification failed";
       return false;
     }
-    VLOG(3) << "HDR_SIG_KEY:\n" << HexDump(s_HdrSigKey.data(), s_HdrSigKey.size());
-
-    if (s_HdrSigKey.empty()) { // Should be caught by exception, this should technically never be reached
-      LOG(ERROR) << "Retrieved HDR_SIG_KEY is empty.";
+    sd_auth_code_info s_Auth{};
+    bool s_Present{};
+    // A backup can refer to a previous generation. Require a match for
+    // the current header without assuming that both generations are equal.
+    if (!ParseAuthCode(p_Input.data(), p_Input.size(), &s_Auth, s_Present) || !s_Present || (CRYPTO_memcmp(s_Auth.pfs_hdr_hash1, s_Header.header_hash, PFS_HASH_SIZE) != 0 && CRYPTO_memcmp(s_Auth.pfs_hdr_hash2, s_Header.header_hash, PFS_HASH_SIZE) != 0)) {
+      LOG(ERROR) << "No auth-code hash matches the current PFS header";
       return false;
     }
-
-    // Compute HMAC-SHA-256 over the header (excluding the bottom signature
-    // field itself) and compare with the stored signature.
-    std::vector<unsigned char> s_Hash;
-    if (!HmacSha256(s_HdrSigKey.data(), s_HdrSigKey.size(), reinterpret_cast<unsigned char *>(s_Header), sizeof(*s_Header) - sizeof(s_Header->bottom_signature), s_Hash)) {
-      LOG(ERROR) << "Unable to generate HMAC for save data header signature";
-      return false;
-    }
-    if (std::memcmp(s_Hash.data(), s_Header->bottom_signature, s_Hash.size()) != 0) {
-      LOG(ERROR) << "Invalid save data header signature";
-      LOG(ERROR) << "  Expected: " << HexDump(s_Hash.data(), s_Hash.size());
-      LOG(ERROR) << "  Actual:   " << HexDump(s_Header->bottom_signature, s_Hash.size());
-      return false;
-    }
-  }
-
-  // --- Auth-code verification -----------------------------------------------
-  sd_auth_code_info s_AuthCodeInfo;
-  std::memset(&s_AuthCodeInfo, '\0', sizeof(s_AuthCodeInfo));
-  bool s_HasAuthCode{false};
-  if (!ParseAuthCode(p_Input.data(), p_Input.size(), &s_AuthCodeInfo, s_HasAuthCode)) {
-    LOG(WARNING) << "Unable to parse auth code";
-  } else if (s_HasAuthCode) {
-    // Decrypt the header's info_data block to access the Open-PSID digest,
-    // partial IDPS, and PAID values stored inside it.
-    std::vector<unsigned char> s_HdrDataKey;
-    try {
-      s_HdrDataKey = key_store::GetKeyData("SAVE_DATA", "HDR_DATA_KEY");
-    } catch (const std::exception &e) {
-      LOG(ERROR) << "Failed to retrieve HDR_DATA_KEY: " << e.what();
-      return false;
-    }
-    VLOG(3) << "HDR_DATA_KEY:\n" << HexDump(s_HdrDataKey.data(), s_HdrDataKey.size());
-
-    if (s_HdrDataKey.empty()) { // Should be caught by exception, this should technically never be reached
-      LOG(ERROR) << "Retrieved HDR_DATA_KEY is empty.";
-      return false;
-    }
-
-    std::vector<unsigned char> s_HdrDataIv;
-    try {
-      s_HdrDataIv = key_store::GetKeyData("SAVE_DATA", "HDR_DATA_IV");
-    } catch (const std::exception &e) {
-      LOG(ERROR) << "Failed to retrieve HDR_DATA_IV: " << e.what();
-      return false;
-    }
-    VLOG(3) << "HDR_DATA_IV:\n" << HexDump(s_HdrDataIv.data(), s_HdrDataIv.size());
-
-    if (s_HdrDataIv.empty()) { // Should be caught by exception, this should technically never be reached
-      LOG(ERROR) << "Retrieved HDR_DATA_IV is empty.";
-      return false;
-    }
-
-    // Decrypt info_data in-place so subsequent fields can be inspected.
-    std::vector<unsigned char> s_Output;
-    if (AesDecryptCbcCts(s_HdrDataKey.data(), s_HdrDataKey.size(), s_HdrDataIv.data(), reinterpret_cast<unsigned char *>(&s_Header->info_data), sizeof(s_Header->info_data), s_Output) != sizeof(s_Header->info_data)) {
-      LOG(ERROR) << "Unable to decrypt header info data";
-      return false;
-    }
-    std::memmove(&s_Header->info_data, s_Output.data(), sizeof(s_Header->info_data));
-
-    // Cross-check the two PFS header hashes stored in the auth-code against
-    // the header's own hash field.
-    if (std::memcmp(s_AuthCodeInfo.pfs_hdr_hash1, s_Header->header_hash, sizeof(s_AuthCodeInfo.pfs_hdr_hash1)) != 0) {
-      LOG(WARNING) << "Invalid PFS header #1 hash in auth code";
-      LOG(WARNING) << "  Expected: " << HexDump(s_Header->header_hash, sizeof(s_Header->header_hash));
-      LOG(WARNING) << "  Actual:   " << HexDump(s_AuthCodeInfo.pfs_hdr_hash1, sizeof(s_AuthCodeInfo.pfs_hdr_hash1));
-    }
-
-    if (std::memcmp(s_AuthCodeInfo.pfs_hdr_hash2, s_Header->header_hash, sizeof(s_AuthCodeInfo.pfs_hdr_hash2)) != 0) {
-      LOG(WARNING) << "Invalid PFS header #2 hash in auth code";
-      LOG(WARNING) << "  Expected: " << HexDump(s_Header->header_hash, sizeof(s_Header->header_hash));
-      LOG(WARNING) << "  Actual:   " << HexDump(s_AuthCodeInfo.pfs_hdr_hash2, sizeof(s_AuthCodeInfo.pfs_hdr_hash2));
-    }
-
-    VLOG(2) << "s_AuthCodeInfo:\n" << HexDump(&s_AuthCodeInfo, sizeof(s_AuthCodeInfo));
-    VLOG(2) << "s_Header.info_data:\n" << HexDump(&s_Header->info_data, sizeof(s_Header->info_data));
-
-    LOG(INFO) << "Open PSID Digest:\n" << HexDump(&s_Header->info_data.open_psid_digest, sizeof(s_Header->info_data.open_psid_digest));
-    LOG(INFO) << "Partial IDPS:\n" << HexDump(&s_Header->info_data.partial_idps, sizeof(s_Header->info_data.partial_idps));
-    LOG(INFO) << "Game PAID: " << Hex(s_Header->info_data.game_paid, false);
-    LOG(INFO) << "ShellUI PAID: " << Hex(s_Header->info_data.shellui_paid, false);
-    LOG(INFO) << "PFS Header Hash #1:\n" << HexDump(&s_AuthCodeInfo.pfs_hdr_hash1, sizeof(s_AuthCodeInfo.pfs_hdr_hash1));
-    LOG(INFO) << "PFS Header Hash #2:\n" << HexDump(&s_AuthCodeInfo.pfs_hdr_hash2, sizeof(s_AuthCodeInfo.pfs_hdr_hash2));
-    LOG(INFO) << "Copy Counter: " << s_AuthCodeInfo.copy_ctr;
-
-    // This isn't required, but can be used to verify the save file belongs to
-    // the user's console. Delegate to the new public helper so callers outside
-    // of SaveDataController can perform the same check.
     if (!p_OpenPsid.empty()) {
-      if (p_OpenPsid.size() != KEYMGR_OPEN_PSID_SIZE) {
-        LOG(WARNING) << "Invalid Open PSID size, skipping verification";
+      auto s_Info{s_Header.info_data};
+      Bytes s_Digest;
+      if (!PsidDigest(p_OpenPsid, s_Digest) || !LoadCipher(s_Key, s_Iv, nullptr) || !DecodeInfo(s_Info, s_Key, s_Iv)) {
+        LOG(ERROR) << "Unable to verify Open PSID";
+        return false;
       }
-      bool psidMatch{false};
-      if (!VerifyOpenPsidDigest(p_Input.data(), p_Input.size(), p_OpenPsid, &psidMatch)) {
-        LOG(WARNING) << "Unable to verify Open PSID digest";
-      } else if (!psidMatch) {
-        LOG(WARNING) << "Open PSID digest does not match";
-        // TODO: Should we have a function to get the OpenPSID digest rather than a verification function so we can print the output here?
-        // LOG(WARNING) << "  Expected: " << HexDump(s_Expected.data(), s_Expected.size());
-        // LOG(WARNING) << "  Actual:   " << HexDump(&s_Header->info_data.open_psid_digest, sizeof(s_Header->info_data.open_psid_digest));
-      } else {
-        LOG(INFO) << "Open PSID matches save";
+      if (CRYPTO_memcmp(s_Info.open_psid_digest, s_Digest.data(), s_Digest.size()) != 0) {
+        LOG(WARNING) << "Open PSID does not match this save";
       }
     }
-
-    // Sanity-check the ShellUI PAID against known valid values.
-    if (s_Header->info_data.shellui_paid != 0x0000000000000000 && //
-        s_Header->info_data.shellui_paid != 0x3800000000000010 && // SHELLCORE
-        s_Header->info_data.shellui_paid != 0x380000000000000F && // SHELLUI
-        s_Header->info_data.shellui_paid != 0x3800000000000015 && // NPXS21003
-        s_Header->info_data.shellui_paid != 0x3800000000000033    // SECURE UI PROCESS
-    ) {
-      LOG(WARNING) << "Unexpected ShellUI PAID ( " << Hex(s_Header->info_data.shellui_paid, false) << ")";
-    }
-  } else {
-    LOG(INFO) << "No auth code present (sd_key_ver=" << s_Header->sd_key_ver << ")";
   }
-
-  // --- PFS context initialisation -------------------------------------------
-
-  auto s_Ctx = pfs::PfsMakeContext(p_Input);
-
-  s_Ctx.enc_tweak_key = s_EncTweakKey;
-  s_Ctx.enc_data_key = s_EncDataKey;
-  s_Ctx.sig_hmac_key = s_SigHmacKey;
-  if (!pfs::PfsInitializeContext(s_Ctx)) {
-    LOG(ERROR) << "Invalid PFS geometry";
-    return false;
-  }
-
-  LOG(INFO) << "PFS block size: " << Hex(s_Ctx.basic_block_size);
-  LOG(INFO) << "PFS encrypted: " << (s_Ctx.is_encrypted ? "yes" : "no");
-  LOG(INFO) << "PFS signed: " << (s_Ctx.is_signed ? "yes" : "no");
-  LOG(INFO) << "PFS dinode count: " << s_Header->dinode_count;
-  LOG(INFO) << "PFS data block count: " << s_Header->data_block_count;
-  LOG(INFO) << "PFS super root dir ino: " << s_Ctx.super_root_dir_ino;
-
-  // --- Parse super root and extract files -----------------------------------
-
-  if (!pfs::PfsParseSuperRootDirectory(s_Ctx)) {
-    LOG(ERROR) << "Unable to parse super root directory";
-    return false;
-  }
-
-  if (!pfs::PfsUnpackAll(s_Ctx, p_OutputDir)) {
+  if (!pfs::PfsParseSuperRootDirectory(s_Ctx) || !pfs::PfsUnpackAll(s_Ctx, p_OutputDir)) {
     LOG(ERROR) << "Unable to extract PFS files";
     return false;
   }
+  return true;
+} catch (const std::filesystem::filesystem_error &e) {
+  LOG(ERROR) << "Cannot extract save files: " << e.what();
+  return false;
+}
 
-  LOG(INFO) << "PFS extraction complete";
+namespace {
+
+// Prepare versioned metadata before modifying blocks. A missing key or malformed
+// record must not leave a plaintext image only partially encrypted.
+struct Metadata {
+  sd_auth_code record{};
+  sd_auth_code_info auth{};
+  Bytes auth_key;
+  Bytes encrypted_info;
+};
+
+bool PrepareMetadata(const encrypt_context &p_Context, const pfs::pfs_header &p_Header, Metadata &p_Meta) {
+  bool s_Present{};
+  if (p_Context.hdr_sig_key.empty() || !DecodeAuth(p_Context.image_data.data(), p_Context.image_data.size(), p_Meta.record, p_Meta.auth, s_Present, p_Meta.auth_key)) {
+    LOG(ERROR) << "Missing signing key or invalid auth record";
+    return false;
+  }
+  if (!s_Present) {
+    if ((p_Header.mode & PFS_MODE_ENCRYPTED_FLAG) || !LoadKey(p_Meta.auth_key, "AUTH_CODE_KEY") || !ValidAesKey(p_Meta.auth_key)) {
+      LOG(ERROR) << "Cannot initialize save authentication metadata";
+      return false;
+    }
+    p_Meta.record.magic = c_AuthMagic;
+    p_Meta.record.version_major = 1;
+  }
+  if (p_Context.copy_ctr >= 0) {
+    p_Meta.auth.copy_ctr = static_cast<uint64_t>(p_Context.copy_ctr);
+  }
+  auto s_Info{p_Header.info_data};
+  Bytes s_Key, s_Iv;
+  if (!LoadCipher(s_Key, s_Iv, nullptr) || (s_Present && !DecodeInfo(s_Info, s_Key, s_Iv))) {
+    return false;
+  }
+  if (!p_Context.open_psid.empty()) {
+    Bytes s_Digest;
+    if (!PsidDigest(p_Context.open_psid, s_Digest)) {
+      LOG(ERROR) << "Unable to generate Open PSID digest";
+      return false;
+    }
+    std::copy(s_Digest.begin(), s_Digest.end(), s_Info.open_psid_digest);
+  }
+  if (RAND_bytes(s_Info.nonce, sizeof(s_Info.nonce)) != 1 || RAND_bytes(p_Meta.record.iv, sizeof(p_Meta.record.iv)) != 1) {
+    LOG(ERROR) << "Cannot generate save metadata randomness";
+    return false;
+  }
+  if (AesEncryptCbcCts(s_Key.data(), s_Key.size(), s_Iv.data(), reinterpret_cast<const unsigned char *>(&s_Info), sizeof(s_Info), p_Meta.encrypted_info) != sizeof(s_Info)) {
+    LOG(ERROR) << "Unable to prepare encrypted save metadata";
+    return false;
+  }
   return true;
 }
 
-// ============================================================================
-// Encryption / packing pipeline
-// ============================================================================
-
-/*
- * @brief Repacks modified files into a PFS image and writes it to disk.
- *
- * High-level workflow:
- *   1. Set up a PFS context from the encrypt context's cached parameters.
- *   2. Parse the super-root directory to find the user-root inode.
- *   3. Pack all files from @p p_InputDir into the PFS image via
- *      pfs::PfsPackAll().
- *   4. Optionally update the Open-PSID digest (if a new PSID was provided in
- *      the encrypt context).
- *   5. Optionally update the auth-code copy counter.
- *   6. Re-sign the header (for key versions > 2).
- *   7. Write the final image to @p p_OutputPath.
- *
- * @param p_EncCtx    Encrypt context (built by BuildEncryptContextFromParams).
- * @param p_InputDir  Directory containing modified files.
- * @param p_OutputPath Destination path for the re-encrypted save.
- * @return true on success.
- */
-bool Encrypt(encrypt_context &p_EncCtx, const std::string &p_InputDir, const std::string &p_OutputPath) {
-  if (p_EncCtx.image_data.size() < sizeof(pfs::pfs_header)) {
-    LOG(ERROR) << "Image data is too small to be valid. (" << p_EncCtx.image_data.size() << " bytes)";
+bool FinalizeHeader(encrypt_context &p_Context, pfs::pfs_header &p_Header, Metadata &p_Meta) {
+  Bytes s_Hash;
+  if (!HeaderHash(p_Header, p_Context.sig_hmac_key, s_Hash)) {
+    LOG(ERROR) << "Cannot compute PFS header hash";
     return false;
   }
+  std::copy(s_Hash.begin(), s_Hash.end(), p_Header.header_hash);
+  if (p_Context.sd_key_ver <= 2) {
+    p_Header.info_data = {};
+    std::fill_n(p_Header.bottom_signature, PFS_HASH_SIZE, 0);
+    if (p_Context.basic_block_size >= c_AuthEnd) {
+      std::fill_n(p_Context.image_data.data() + SD_AUTH_CODE_OFFSET, sizeof(sd_auth_code), 0);
+    }
+    return true;
+  }
 
-  pfs::pfs_header *s_Header{reinterpret_cast<pfs::pfs_header *>(p_EncCtx.image_data.data())};
+  // A preserved copy counter does not imply unchanged file contents.
+  std::copy(s_Hash.begin(), s_Hash.end(), p_Meta.auth.pfs_hdr_hash1);
+  std::copy(s_Hash.begin(), s_Hash.end(), p_Meta.auth.pfs_hdr_hash2);
+  Bytes s_Encrypted;
+  if (AesEncryptCbcCts(p_Meta.auth_key.data(), p_Meta.auth_key.size(), p_Meta.record.iv, reinterpret_cast<const unsigned char *>(&p_Meta.auth), sizeof(p_Meta.auth), s_Encrypted) != sizeof(p_Meta.auth)) {
+    LOG(ERROR) << "Cannot encrypt auth-code record";
+    return false;
+  }
+  std::memmove(&p_Header.info_data, p_Meta.encrypted_info.data(), sizeof(p_Header.info_data));
+  Bytes s_Signature;
+  if (!HeaderSignature(p_Header, p_Context.hdr_sig_key, s_Signature)) {
+    LOG(ERROR) << "Cannot sign save header";
+    return false;
+  }
+  std::copy(s_Signature.begin(), s_Signature.end(), p_Header.bottom_signature);
+  auto *s_Record{p_Context.image_data.data() + SD_AUTH_CODE_OFFSET};
+  std::memmove(s_Record, &p_Meta.record, offsetof(sd_auth_code, data));
+  std::copy(s_Encrypted.begin(), s_Encrypted.end(), s_Record + offsetof(sd_auth_code, data));
+  return true;
+}
 
-  // --- PFS context initialisation (mirrors Decrypt's setup) -----------------
-  auto s_Ctx = pfs::PfsMakeContext(p_EncCtx.image_data);
+// A sibling temporary file also allows the destination to be the file backing
+// a private mapping. Truncating that file during the write can cause SIGBUS.
+bool WriteImage(const MappedBuffer &p_Image, const std::string &p_Path) {
+  struct stat s_Status {};
+  const bool s_Exists{lstat(p_Path.c_str(), &s_Status) == 0};
+  if ((s_Exists && !S_ISREG(s_Status.st_mode)) || (!s_Exists && errno != ENOENT)) {
+    LOG(ERROR) << "Invalid save destination";
+    return false;
+  }
+  std::string s_Path{(std::filesystem::path(p_Path).parent_path() / ".save-XXXXXX").string()};
+  const int s_Fd{mkstemp(s_Path.data())}; // Flawfinder: ignore - POSIX creates an exclusive mode-0600 file and writes use the returned descriptor.
+  if (s_Fd < 0) {
+    PLOG(ERROR) << "Cannot create temporary save";
+    return false;
+  }
+  size_t s_Written{0};
+  while (s_Written < p_Image.size()) {
+    const auto s_Count{write(s_Fd, p_Image.data() + s_Written, std::min<size_t>(p_Image.size() - s_Written, 0x1000000))};
+    if (s_Count < 0 && errno == EINTR) {
+      continue;
+    }
+    if (s_Count <= 0) {
+      PLOG(ERROR) << "Cannot write save image";
+      break;
+    }
+    s_Written += static_cast<size_t>(s_Count);
+  }
+  bool s_Ok{s_Written == p_Image.size() && (!s_Exists || fchmod(s_Fd, s_Status.st_mode & 0777) == 0)};
+  if (close(s_Fd) != 0) {
+    s_Ok = false;
+  }
+  if (!s_Ok || std::rename(s_Path.c_str(), p_Path.c_str()) != 0) {
+    PLOG(ERROR) << "Cannot finalize save image";
+    if (std::remove(s_Path.c_str()) != 0) {
+      PLOG(ERROR) << "Cannot remove temporary save";
+    }
+    return false;
+  }
+  return true;
+}
 
+} // namespace
+
+bool Encrypt(encrypt_context &p_EncCtx, const std::string &p_InputDir, const std::string &p_OutputPath) try {
+  if (p_OutputPath.empty() || p_OutputPath.find('\0') != std::string::npos || (!p_EncCtx.skip_pack && (p_InputDir.empty() || p_InputDir.find('\0') != std::string::npos))) {
+    LOG(ERROR) << "Invalid save path";
+    return false;
+  }
+  if (p_EncCtx.copy_ctr < -1 || (!p_EncCtx.open_psid.empty() && p_EncCtx.open_psid.size() != KEYMGR_OPEN_PSID_SIZE)) {
+    LOG(ERROR) << "Invalid copy counter or Open PSID length";
+    return false;
+  }
+  if (p_EncCtx.sig_hmac_key.size() != PFS_HASH_SIZE || (p_EncCtx.is_encrypted && (p_EncCtx.enc_data_key.size() != c_BlockSize || p_EncCtx.enc_tweak_key.size() != c_BlockSize))) {
+    LOG(ERROR) << "Invalid PFS key sizes";
+    return false;
+  }
+  auto s_Ctx{pfs::PfsMakeContext(p_EncCtx.image_data)};
   s_Ctx.enc_tweak_key = p_EncCtx.enc_tweak_key;
   s_Ctx.enc_data_key = p_EncCtx.enc_data_key;
   s_Ctx.sig_hmac_key = p_EncCtx.sig_hmac_key;
-  if (!pfs::PfsInitializeContext(s_Ctx) || s_Ctx.basic_block_size != p_EncCtx.basic_block_size || s_Ctx.format != p_EncCtx.format) {
-    LOG(ERROR) << "Invalid or mismatched PFS geometry";
+  if (!Initialize(s_Ctx) || s_Ctx.basic_block_size != p_EncCtx.basic_block_size || s_Ctx.format != p_EncCtx.format || s_Ctx.is_signed != p_EncCtx.is_signed || (s_Ctx.is_encrypted && !p_EncCtx.is_encrypted) || s_Ctx.header->sd_key_ver != p_EncCtx.sd_key_ver) {
+    LOG(ERROR) << "Invalid or mismatched PFS geometry, key version or mode";
     return false;
   }
-  const bool s_ImageIsPlaintext{!s_Ctx.is_encrypted};
-  s_Ctx.is_signed = p_EncCtx.is_signed;
-
-  LOG(INFO) << "PFS block size: " << Hex(s_Ctx.basic_block_size);
-  LOG(INFO) << "PFS encrypted: " << (s_Ctx.is_encrypted ? "yes" : "no");
-  LOG(INFO) << "PFS signed: " << (s_Ctx.is_signed ? "yes" : "no");
-
-  // --- Parse and pack -------------------------------------------------------
-
+  auto &s_Header{*s_Ctx.header};
+  const auto s_Blocks{s_Header.data_block_count};
+  const auto s_End{p_EncCtx.used_block_count ? p_EncCtx.used_block_count : s_Blocks};
+  const auto s_Backup{p_EncCtx.backup_block};
+  auto *s_Image{p_EncCtx.image_data.data()};
+  if ((!s_Ctx.is_encrypted && s_Header.nbackup && !s_Backup) || s_End > s_Blocks || s_End <= s_Header.dinode_block_count) {
+    LOG(ERROR) << "Invalid allocated range or missing PFS backup";
+    return false;
+  }
+  if (s_Backup && (s_Ctx.is_encrypted || s_Header.nbackup != 1 || s_Backup != pfs::PfsImageLayout::BackupBlock(s_Blocks) || s_Backup >= s_Blocks || std::memcmp(s_Image + s_Backup * s_Ctx.basic_block_size, s_Image, sizeof(pfs::pfs_header)) != 0)) {
+    LOG(ERROR) << "Invalid PFS backup block " << s_Backup;
+    return false;
+  }
+  Metadata s_Meta;
+  if (p_EncCtx.sd_key_ver > 2 && !PrepareMetadata(p_EncCtx, s_Header, s_Meta)) {
+    return false;
+  }
   if (!pfs::PfsParseSuperRootDirectory(s_Ctx)) {
     LOG(ERROR) << "Unable to parse super root directory";
     return false;
   }
 
-  // If the image is still plaintext but the output must be encrypted, encrypt
-  // allocated blocks in-place before PfsPackAll runs. PfsPackAll reads
-  // inodes via PfsReadBlocks (which decrypts), so the image must already be in
-  // its encrypted form for those reads to succeed.
-  if (s_ImageIsPlaintext && p_EncCtx.is_encrypted) {
+  // Pack reads encrypted inodes. Convert allocated runs first, excluding the
+  // reserved backup and any unused tail supplied by the PFS layout.
+  if (!s_Ctx.is_encrypted && p_EncCtx.is_encrypted) {
     s_Ctx.is_encrypted = true;
-    uint64_t s_TotalBlocks{p_EncCtx.image_data.size() >> s_Ctx.basic_block_size_shift};
-
-    // A sequential image can contain a reserved plaintext header inside
-    // the allocated range. Leave it and trailing padding untouched.
-    uint64_t s_EncryptEnd{s_TotalBlocks};
-    if (p_EncCtx.used_block_count > 0 && p_EncCtx.used_block_count < s_TotalBlocks) {
-      s_EncryptEnd = p_EncCtx.used_block_count;
-      LOG(INFO) << "Encrypting blocks 1-" << (s_EncryptEnd - 1) << " (" << (s_TotalBlocks - s_EncryptEnd) << " padding blocks left unencrypted)";
-    }
-
-    for (uint64_t b{1}; b < s_EncryptEnd; ++b) {
-      if (b == p_EncCtx.backup_block) {
-        continue;
-      }
-      const unsigned char *s_Src{p_EncCtx.image_data.data() + (b << s_Ctx.basic_block_size_shift)};
-      // PfsWriteBlocks encrypts each sector into separate scratch storage.
-      if (!pfs::PfsWriteBlocks(s_Ctx, b, s_Src, 1)) {
-        LOG(ERROR) << "Failed to encrypt block " << b;
-        return false;
-      }
-    }
-    s_Header->mode |= PFS_MODE_ENCRYPTED_FLAG;
-    LOG(INFO) << "Encrypted " << (s_EncryptEnd - 1 - (p_EncCtx.backup_block != 0 && p_EncCtx.backup_block < s_EncryptEnd)) << " blocks in-place";
-  }
-
-  if (!p_EncCtx.skip_pack) {
-    if (!pfs::PfsPackAll(s_Ctx, p_InputDir)) {
-      LOG(ERROR) << "Unable to pack PFS files";
+    const auto s_WriteRun = [&](uint64_t p_Start, uint64_t p_End) { return p_Start >= p_End || pfs::PfsWriteBlocks(s_Ctx, p_Start, s_Image + p_Start * s_Ctx.basic_block_size, p_End - p_Start); };
+    if (!s_WriteRun(1, s_Backup ? std::min(s_Backup, s_End) : s_End) || (s_Backup && !s_WriteRun(s_Backup + 1, s_End))) {
+      LOG(ERROR) << "Unable to encrypt allocated PFS blocks";
       return false;
     }
-  } else {
-    LOG(INFO) << "Skipping PfsPackAll (skip_pack flag set)";
+    s_Header.mode |= PFS_MODE_ENCRYPTED_FLAG;
   }
-
-  // --- Compute per-block HMAC digests (signed formats only) -----------------
-  if (s_Ctx.is_signed) {
-    if (!pfs::PfsSignAllBlocks(s_Ctx)) {
-      LOG(ERROR) << "Unable to sign PFS blocks";
-      return false;
-    }
-  }
-
-  // --- Recompute header hash so that auth-code values are valid -------------
-  auto ComputeHeaderHash = [&s_Ctx](pfs::pfs_header *hdr) -> bool {
-    // The header "hash" is actually an HMAC-SHA-256 keyed with the PFS signing
-    // key and covers the entire pfs_header (0x5A0 bytes). During computation
-    // the header_hash, bottom_signature, and info_data fields are zeroed -
-    // they are authentication-time-dependent and must be excluded from the
-    // digest input.
-    uint8_t s_BackupHash[PFS_HASH_SIZE];
-    uint8_t s_BackupSig[PFS_HASH_SIZE];
-    pfs::sd_info_data s_BackupInfo;
-    std::memmove(s_BackupHash, hdr->header_hash, sizeof(s_BackupHash));
-    std::memmove(s_BackupSig, hdr->bottom_signature, sizeof(s_BackupSig));
-    std::memmove(&s_BackupInfo, &hdr->info_data, sizeof(s_BackupInfo));
-
-    std::memset(hdr->header_hash, 0, sizeof(hdr->header_hash));
-    std::memset(hdr->bottom_signature, 0, sizeof(hdr->bottom_signature));
-    std::memset(&hdr->info_data, 0, sizeof(hdr->info_data));
-
-    std::vector<unsigned char> h;
-    bool s_Ok = HmacSha256(s_Ctx.sig_hmac_key.data(), s_Ctx.sig_hmac_key.size(), reinterpret_cast<unsigned char *>(hdr), sizeof(*hdr), h);
-
-    // Restore backed-up fields before checking the result.
-    std::memmove(hdr->bottom_signature, s_BackupSig, sizeof(s_BackupSig));
-    std::memmove(&hdr->info_data, &s_BackupInfo, sizeof(s_BackupInfo));
-
-    if (!s_Ok) {
-      std::memmove(hdr->header_hash, s_BackupHash, sizeof(s_BackupHash));
-      return false;
-    }
-    std::memmove(hdr->header_hash, h.data(), h.size());
-    return true; };
-
-  if (!ComputeHeaderHash(s_Header)) {
-    LOG(ERROR) << "Failed to compute header hash";
+  if (!p_EncCtx.skip_pack && !pfs::PfsPackAll(s_Ctx, p_InputDir)) {
+    LOG(ERROR) << "Unable to pack save files";
     return false;
   }
-
-  // --- Update Open-PSID digest and/or copy counter --------------------------
-  // sd_key_ver <= 2 saves do not use encrypted info_data, auth codes, or
-  // header signatures. These fields must remain zeroed in the final output.
-  if (p_EncCtx.sd_key_ver <= 2) {
-    std::memset(&s_Header->info_data, 0, sizeof(s_Header->info_data));
-    std::memset(s_Header->bottom_signature, 0, sizeof(s_Header->bottom_signature));
-    LOG(INFO) << "sd_key_ver=" << p_EncCtx.sd_key_ver << ": info_data/auth-code/bottom_signature left zeroed (not used in this format)";
-  } else {
-    bool s_NeedsInfoDataUpdate{!p_EncCtx.open_psid.empty()};
-    bool s_NeedsAuthCodeUpdate{p_EncCtx.copy_ctr >= 0};
-
-    // Retrieve HDR_DATA_KEY/IV early; we'll always re-encrypt the info_data
-    // block if we have them (even when no fields change). This ensures the
-    // decryption path doesn't see plaintext zeros and produce the misleading
-    // D_K(0) pattern shown in the bug report.
-    std::vector<unsigned char> s_HdrDataKey;
-    std::vector<unsigned char> s_HdrDataIv;
-    bool s_HdrKeysAvailable{true};
-    try {
-      s_HdrDataKey = key_store::GetKeyData("SAVE_DATA", "HDR_DATA_KEY");
-      s_HdrDataIv = key_store::GetKeyData("SAVE_DATA", "HDR_DATA_IV");
-    } catch (const std::exception &e) {
-      LOG(ERROR) << "Failed to retrieve HDR_DATA_KEY/IV: " << e.what();
-      s_HdrKeysAvailable = false;
-    }
-    if (s_HdrKeysAvailable && (s_HdrDataKey.empty() || s_HdrDataIv.empty())) {
-      LOG(ERROR) << "Retrieved HDR_DATA_KEY or HDR_DATA_IV is empty.";
-      return false;
-    }
-
-    if (s_HdrKeysAvailable) {
-      // Decrypt existing info_data (if encrypted) or copy plaintext.
-      std::vector<unsigned char> s_DecInfoData;
-      if (!s_ImageIsPlaintext) {
-        if (AesDecryptCbcCts(s_HdrDataKey.data(), s_HdrDataKey.size(), s_HdrDataIv.data(), reinterpret_cast<unsigned char *>(&s_Header->info_data), sizeof(s_Header->info_data), s_DecInfoData) != sizeof(s_Header->info_data)) {
-          LOG(ERROR) << "Unable to decrypt header info data";
-          return false;
-        }
-      } else {
-        s_DecInfoData.assign(reinterpret_cast<unsigned char *>(&s_Header->info_data), reinterpret_cast<unsigned char *>(&s_Header->info_data) + sizeof(s_Header->info_data));
-      }
-      pfs::sd_info_data *s_InfoData{reinterpret_cast<pfs::sd_info_data *>(s_DecInfoData.data())};
-
-      if (s_NeedsInfoDataUpdate) {
-        if (p_EncCtx.open_psid.size() != KEYMGR_OPEN_PSID_SIZE) {
-          LOG(ERROR) << "Invalid Open PSID size";
-          LOG(ERROR) << "  Expected: " << Hex(KEYMGR_OPEN_PSID_SIZE);
-          LOG(ERROR) << "  Actual:   " << Hex(p_EncCtx.open_psid.size());
-          return false;
-        }
-
-        std::vector<unsigned char> s_OpenPsidSigKey;
-        try {
-          s_OpenPsidSigKey = key_store::GetKeyData("SAVE_DATA", "OPEN_PSID_SIG_KEY");
-        } catch (const std::exception &e) {
-          LOG(ERROR) << "Failed to retrieve OPEN_PSID_SIG_KEY: " << e.what();
-          return false;
-        }
-        if (s_OpenPsidSigKey.empty()) {
-          LOG(ERROR) << "Retrieved OPEN_PSID_SIG_KEY is empty.";
-          return false;
-        }
-
-        std::vector<unsigned char> s_NewDigest;
-        if (!Cmac(s_OpenPsidSigKey.data(), s_OpenPsidSigKey.size(), p_EncCtx.open_psid.data(), p_EncCtx.open_psid.size(), s_NewDigest)) {
-          LOG(ERROR) << "Unable to generate CMAC for new Open PSID digest";
-          return false;
-        }
-        std::memmove(s_InfoData->open_psid_digest, s_NewDigest.data(), sizeof(s_InfoData->open_psid_digest));
-        LOG(INFO) << "Updated Open PSID digest";
-      }
-
-      // Randomize the info_data nonce to prevent ciphertext correlation across
-      // re-encryptions. Done after all plaintext modifications (PSID update,
-      // etc.) and before re-encryption so the encrypted output and any
-      // subsequent signatures (bottom_signature) account for the new value.
-      if (RAND_bytes(s_InfoData->nonce, sizeof(s_InfoData->nonce)) != 1) {
-        LOG(ERROR) << "Failed to generate random nonce for info_data";
-        return false;
-      }
-      VLOG(2) << "Randomized info_data nonce:\n" << HexDump(s_InfoData->nonce, sizeof(s_InfoData->nonce));
-
-      std::vector<unsigned char> s_EncInfoData;
-      if (AesEncryptCbcCts(s_HdrDataKey.data(), s_HdrDataKey.size(), s_HdrDataIv.data(), s_DecInfoData.data(), s_DecInfoData.size(), s_EncInfoData) != sizeof(s_Header->info_data)) {
-        LOG(ERROR) << "Unable to encrypt header info data";
-        return false;
-      }
-      std::memmove(&s_Header->info_data, s_EncInfoData.data(), sizeof(s_Header->info_data));
-    }
-
-    // Update auth-code (copy counter and PFS header hashes) if requested.
-    if (s_NeedsAuthCodeUpdate) {
-      if (p_EncCtx.image_data.size() < SD_AUTH_CODE_OFFSET + sizeof(sd_auth_code)) {
-        LOG(ERROR) << "Image data is too small to contain an auth code";
-        return false;
-      }
-
-      sd_auth_code *s_AuthCode{reinterpret_cast<sd_auth_code *>(p_EncCtx.image_data.data() + SD_AUTH_CODE_OFFSET)};
-
-      const uint64_t s_AuthCodeMagic{__builtin_bswap64(0x792B1AC1BB9B9A45)};
-      bool s_IsNewAuthCode{std::memcmp(&s_AuthCode->magic, &s_AuthCodeMagic, sizeof(s_AuthCode->magic)) != 0};
-
-      // Retrieve auth code key (needed for both new and existing auth codes).
-      std::vector<unsigned char> s_AuthCodeKey;
-      try {
-        s_AuthCodeKey = key_store::GetKeyData("SAVE_DATA", "AUTH_CODE_KEY");
-      } catch (const std::exception &e) {
-        LOG(ERROR) << "Failed to retrieve AUTH_CODE_KEY: " << e.what();
-        return false;
-      }
-      if (s_AuthCodeKey.empty()) {
-        LOG(ERROR) << "Retrieved AUTH_CODE_KEY is empty.";
-        return false;
-      }
-
-      if (s_IsNewAuthCode) {
-        // No existing auth code - create one from scratch.
-        LOG(INFO) << "Creating new auth code block";
-
-        // Set auth code header fields.
-        std::memmove(&s_AuthCode->magic, &s_AuthCodeMagic, sizeof(s_AuthCode->magic));
-        s_AuthCode->version_major = 1;
-        s_AuthCode->version_minor = 0;
-
-        // Generate a random IV.
-        if (RAND_bytes(s_AuthCode->iv, sizeof(s_AuthCode->iv)) != 1) {
-          LOG(ERROR) << "Failed to generate random IV for auth code";
-          return false;
-        }
-
-        // Build the plaintext auth code info.
-        sd_auth_code_info s_NewInfo;
-        std::memset(&s_NewInfo, 0, sizeof(s_NewInfo));
-        std::memmove(s_NewInfo.pfs_hdr_hash1, s_Header->header_hash, sizeof(s_NewInfo.pfs_hdr_hash1));
-        std::memmove(s_NewInfo.pfs_hdr_hash2, s_Header->header_hash, sizeof(s_NewInfo.pfs_hdr_hash2));
-        s_NewInfo.copy_ctr = static_cast<uint64_t>(p_EncCtx.copy_ctr);
-
-        // Encrypt the auth code info.
-        std::vector<unsigned char> s_EncAuthCode;
-        if (AesEncryptCbcCts(s_AuthCodeKey.data(), s_AuthCodeKey.size(), s_AuthCode->iv, reinterpret_cast<unsigned char *>(&s_NewInfo), sizeof(s_NewInfo), s_EncAuthCode) != sizeof(s_AuthCode->data)) {
-          LOG(ERROR) << "Unable to encrypt new auth code info";
-          return false;
-        }
-        std::memmove(s_AuthCode->data, s_EncAuthCode.data(), sizeof(s_AuthCode->data));
-        LOG(INFO) << "Auth code created (copy_ctr=" << p_EncCtx.copy_ctr << ")";
-      } else {
-        // Existing auth code - decrypt, modify, re-encrypt.
-        std::vector<unsigned char> s_DecAuthCode;
-        if (AesDecryptCbcCts(s_AuthCodeKey.data(), s_AuthCodeKey.size(), s_AuthCode->iv, s_AuthCode->data, sizeof(s_AuthCode->data), s_DecAuthCode) != sizeof(s_AuthCode->data)) {
-          LOG(ERROR) << "Unable to decrypt auth code info for copy counter update";
-          return false;
-        }
-        sd_auth_code_info *s_AuthInfo{reinterpret_cast<sd_auth_code_info *>(s_DecAuthCode.data())};
-
-        LOG(INFO) << "Updating copy counter: " << s_AuthInfo->copy_ctr << " -> " << p_EncCtx.copy_ctr;
-        s_AuthInfo->copy_ctr = static_cast<uint64_t>(p_EncCtx.copy_ctr);
-
-        // Synchronise PFS header hashes with the current header_hash.
-        std::memmove(s_AuthInfo->pfs_hdr_hash1, s_Header->header_hash, sizeof(s_AuthInfo->pfs_hdr_hash1));
-        std::memmove(s_AuthInfo->pfs_hdr_hash2, s_Header->header_hash, sizeof(s_AuthInfo->pfs_hdr_hash2));
-
-        // Re-encrypt auth-code payload.
-        std::vector<unsigned char> s_EncAuthCode;
-        if (AesEncryptCbcCts(s_AuthCodeKey.data(), s_AuthCodeKey.size(), s_AuthCode->iv, s_DecAuthCode.data(), s_DecAuthCode.size(), s_EncAuthCode) != sizeof(s_AuthCode->data)) {
-          LOG(ERROR) << "Unable to re-encrypt auth code info";
-          return false;
-        }
-        std::memmove(s_AuthCode->data, s_EncAuthCode.data(), sizeof(s_AuthCode->data));
-        LOG(INFO) << "Auth code updated";
-      }
-    }
-  } // sd_key_ver > 2
-
-  // --- Re-sign header (key versions > 2) ------------------------------------
-  if (p_EncCtx.sd_key_ver > 2 && !p_EncCtx.hdr_sig_key.empty()) {
-    std::vector<unsigned char> s_Hash;
-    if (!HmacSha256(p_EncCtx.hdr_sig_key.data(), p_EncCtx.hdr_sig_key.size(), reinterpret_cast<unsigned char *>(s_Header), sizeof(*s_Header) - sizeof(s_Header->bottom_signature), s_Hash)) {
-      LOG(ERROR) << "Unable to generate HMAC for save data header signature";
-      return false;
-    }
-    std::memmove(s_Header->bottom_signature, s_Hash.data(), s_Hash.size());
-    LOG(INFO) << "Header signature regenerated";
-  }
-
-  // A fresh save has no previous generation. Snapshot the complete finalized
-  // header block, including the auth code at its end, without applying XTS.
-  if (p_EncCtx.backup_block != 0) {
-    const uint64_t s_Backup{p_EncCtx.backup_block};
-    if (!s_ImageIsPlaintext || !p_EncCtx.used_block_count || s_Ctx.basic_block_size < sizeof(pfs::pfs_header) || s_Backup >= p_EncCtx.image_data.size() / s_Ctx.basic_block_size || std::memcmp(p_EncCtx.image_data.data() + s_Backup * s_Ctx.basic_block_size, s_Header, 16) != 0) {
-      LOG(ERROR) << "Invalid PFS backup block " << s_Backup;
-      return false;
-    }
-    std::memmove(p_EncCtx.image_data.data() + s_Backup * s_Ctx.basic_block_size, p_EncCtx.image_data.data(), s_Ctx.basic_block_size);
-  }
-
-  // --- Write output file ----------------------------------------------------
-  std::ofstream s_OutFile(p_OutputPath, std::ios::out | std::ios::binary | std::ios::trunc);
-  if (!s_OutFile.good()) {
-    LOG(ERROR) << "Unable to create output file: " << p_OutputPath;
+  if (s_Ctx.is_signed && !pfs::PfsSignAllBlocks(s_Ctx)) {
+    LOG(ERROR) << "Unable to sign PFS blocks";
     return false;
   }
-  s_OutFile.write(reinterpret_cast<const char *>(p_EncCtx.image_data.data()), p_EncCtx.image_data.size());
-  if (!s_OutFile.good()) {
-    LOG(ERROR) << "Unable to write output file";
-    s_OutFile.close();
+  if (!FinalizeHeader(p_EncCtx, s_Header, s_Meta)) {
     return false;
   }
-  s_OutFile.close();
+  if (s_Backup) {
+    std::memmove(s_Image + s_Backup * s_Ctx.basic_block_size, s_Image, s_Ctx.basic_block_size);
+  }
+  return WriteImage(p_EncCtx.image_data, p_OutputPath);
+} catch (const std::filesystem::filesystem_error &e) {
+  LOG(ERROR) << "Cannot pack save files: " << e.what();
+  return false;
+}
 
-  LOG(INFO) << "PFS packing complete: " << p_OutputPath;
+bool BuildEncryptContextFromParams(MappedBuffer &&p_ImageData, uint32_t p_SdKeyVer, const Bytes &p_OpenPsid, int64_t p_CopyCtr, encrypt_context &p_Ctx, Bytes &p_RawKeyMaterial) {
+  auto s_Pfs{pfs::PfsMakeContext(p_ImageData)};
+  if (p_CopyCtr < -1 || (!p_OpenPsid.empty() && p_OpenPsid.size() != KEYMGR_OPEN_PSID_SIZE) || !Initialize(s_Pfs) || s_Pfs.is_encrypted || s_Pfs.header->sd_key_ver != p_SdKeyVer) {
+    LOG(ERROR) << "Invalid fresh save image or metadata";
+    return false;
+  }
+  encrypt_context s_New{};
+  Bytes s_Key, s_Iv;
+  if (!LoadCipher(s_Key, s_Iv, &p_SdKeyVer) || (p_SdKeyVer > 2 && !LoadKey(s_New.hdr_sig_key, "HDR_SIG_KEY"))) {
+    return false;
+  }
+  Bytes s_ImageKey(c_KeySize), s_Raw;
+  if (RAND_bytes(s_ImageKey.data(), static_cast<int>(s_ImageKey.size())) != 1 || AesEncryptCbcCts(s_Key.data(), s_Key.size(), s_Iv.data(), s_ImageKey.data(), s_ImageKey.size(), s_Raw) != c_KeySize) {
+    LOG(ERROR) << "Cannot generate save image key";
+    return false;
+  }
+  if (!DeriveKeys(s_ImageKey, *s_Pfs.header, s_New.enc_tweak_key, s_New.enc_data_key, s_New.sig_hmac_key)) {
+    LOG(ERROR) << "Unable to prepare image keys";
+    return false;
+  }
+  s_New.basic_block_size = s_Pfs.basic_block_size;
+  s_New.sd_key_ver = p_SdKeyVer;
+  s_New.is_signed = s_Pfs.is_signed;
+  s_New.format = s_Pfs.format;
+  s_New.open_psid = p_OpenPsid;
+  s_New.copy_ctr = p_CopyCtr;
+  // PfsCreateImage produces plaintext regardless of the requested output mode.
+  s_New.is_encrypted = true;
+  if (s_Pfs.header->nbackup) {
+    s_New.backup_block = pfs::PfsImageLayout::BackupBlock(s_Pfs.header->data_block_count);
+  }
+  // Publish the outputs together only after all fallible preparation.
+  s_New.image_data = std::move(p_ImageData);
+  p_Ctx = std::move(s_New);
+  p_RawKeyMaterial = std::move(s_Raw);
   return true;
 }
 
-// ============================================================================
-// From-scratch save creation
-// ============================================================================
-
-/*
- * @brief Builds an encrypt_context from a freshly-created PFS image.
- *
- * See the header for the full description.
- */
-bool BuildEncryptContextFromParams(MappedBuffer &&p_ImageData, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_OpenPsid, int64_t p_CopyCtr, encrypt_context &p_Ctx, std::vector<unsigned char> &p_RawKeyMaterial) {
-  if (p_ImageData.size() < sizeof(pfs::pfs_header)) {
-    LOG(ERROR) << "Image data too small to contain a PFS header (" << p_ImageData.size() << " bytes)";
+bool CreateSealedKey(const Bytes &p_RawKeyMaterial, uint32_t p_Version, Bytes &p_SealedKeyData) {
+  if (p_RawKeyMaterial.size() != c_KeySize) {
+    LOG(ERROR) << "Invalid raw key material size " << p_RawKeyMaterial.size();
     return false;
   }
-
-  const pfs::pfs_header *s_Header{reinterpret_cast<const pfs::pfs_header *>(p_ImageData.data())};
-
-  // --- Generate a cryptographically random 32-byte image key ----------------
-  std::vector<unsigned char> s_ImageKey(SEALED_KEY_ENCRYPTED_KEY_SIZE);
-  if (RAND_bytes(s_ImageKey.data(), static_cast<int>(s_ImageKey.size())) != 1) {
-    LOG(ERROR) << "Failed to generate random image key";
-    return false;
-  }
-  VLOG(3) << "Generated image key:\n" << HexDump(s_ImageKey.data(), s_ImageKey.size());
-
-  // --- Retrieve CONTENT_KEY / CONTENT_IV from key store ---------------------
-  std::vector<unsigned char> s_ContentKey;
-  try {
-    s_ContentKey = key_store::GetKeyData("SAVE_DATA", "CONTENT_KEY", p_SdKeyVer);
-  } catch (const std::exception &e) {
-    LOG(ERROR) << "Content key index out of range (Index: " << p_SdKeyVer << ")";
-    return false;
-  }
-  if (s_ContentKey.empty()) {
-    LOG(ERROR) << "Retrieved CONTENT_KEY is empty.";
-    return false;
-  }
-
-  std::vector<unsigned char> s_ContentIV;
-  try {
-    s_ContentIV = key_store::GetKeyData("SAVE_DATA", "CONTENT_IV");
-  } catch (const std::exception &e) {
-    LOG(ERROR) << "Failed to retrieve CONTENT_IV: " << e.what();
-    return false;
-  }
-  if (s_ContentIV.empty()) {
-    LOG(ERROR) << "Retrieved CONTENT_IV is empty.";
-    return false;
-  }
-
-  // --- Encrypt image key -> raw key material (for sealed-key creation) ------
-  if (AesEncryptCbcCts(s_ContentKey.data(), s_ContentKey.size(), s_ContentIV.data(), s_ImageKey.data(), s_ImageKey.size(), p_RawKeyMaterial) != s_ImageKey.size()) {
-    LOG(ERROR) << "Failed to encrypt image key into raw key material";
-    return false;
-  }
-  VLOG(3) << "Raw key material:\n" << HexDump(p_RawKeyMaterial.data(), p_RawKeyMaterial.size());
-
-  // --- Derive encryption and signing keys from image_key + crypt_seed -------
-  std::vector<unsigned char> s_Seed(s_Header->crypt_seed, s_Header->crypt_seed + sizeof(s_Header->crypt_seed));
-
-  std::vector<unsigned char> s_TempKey;
-  if (!GenerateEncryptionKey(s_ImageKey, s_Seed, s_TempKey)) {
-    LOG(ERROR) << "Failed to generate encryption keys";
-    return false;
-  }
-  p_Ctx.enc_tweak_key.assign(s_TempKey.begin(), s_TempKey.begin() + KEYMGR_AES_KEY_SIZE);
-  p_Ctx.enc_data_key.assign(s_TempKey.begin() + KEYMGR_AES_KEY_SIZE, s_TempKey.begin() + KEYMGR_AES_KEY_SIZE * 2);
-
-  if (!GenerateSigningKey(s_ImageKey, s_Seed, s_TempKey)) {
-    LOG(ERROR) << "Failed to generate signing key";
-    return false;
-  }
-  p_Ctx.sig_hmac_key = s_TempKey;
-
-  VLOG(3) << "s_Seed:\n" << HexDump(s_Seed.data(), s_Seed.size());
-  VLOG(3) << "s_ImageKey:\n" << HexDump(s_ImageKey.data(), s_ImageKey.size());
-  VLOG(3) << "s_EncTweakKey:\n" << HexDump(p_Ctx.enc_tweak_key.data(), p_Ctx.enc_tweak_key.size());
-  VLOG(3) << "s_EncDataKey:\n" << HexDump(p_Ctx.enc_data_key.data(), p_Ctx.enc_data_key.size());
-  VLOG(3) << "s_SigHmacKey:\n" << HexDump(p_Ctx.sig_hmac_key.data(), p_Ctx.sig_hmac_key.size());
-
-  // --- Populate remaining context fields ------------------------------------
-  p_Ctx.image_data = std::move(p_ImageData);
-  p_Ctx.basic_block_size = s_Header->basic_block_size;
-  p_Ctx.sd_key_ver = p_SdKeyVer;
-  p_Ctx.is_encrypted = (s_Header->mode & PFS_MODE_ENCRYPTED_FLAG) != 0;
-  p_Ctx.is_signed = (s_Header->mode & PFS_MODE_SIGNED_FLAG) != 0;
-  p_Ctx.format = static_cast<pfs::pfs_format>(s_Header->mode & PFS_MODE_FORMAT_MASK);
-  p_Ctx.open_psid = p_OpenPsid;
-  p_Ctx.copy_ctr = p_CopyCtr;
-  p_Ctx.sealed_key_version = 0;
-  p_Ctx.used_block_count = 0;
-  p_Ctx.backup_block = 0;
-  p_Ctx.skip_pack = false;
-
-  // Retrieve header signing key if needed (key versions > 2).
-  p_Ctx.hdr_sig_key.clear();
-  if (p_SdKeyVer > 2) {
-    try {
-      p_Ctx.hdr_sig_key = key_store::GetKeyData("SAVE_DATA", "HDR_SIG_KEY");
-    } catch (const std::exception &e) {
-      LOG(ERROR) << "Failed to retrieve HDR_SIG_KEY: " << e.what();
-      return false;
-    }
-    if (p_Ctx.hdr_sig_key.empty()) {
-      LOG(ERROR) << "Retrieved HDR_SIG_KEY is empty.";
-      return false;
-    }
-    VLOG(3) << "HDR_SIG_KEY:\n" << HexDump(p_Ctx.hdr_sig_key.data(), p_Ctx.hdr_sig_key.size());
-  }
-
-  LOG(INFO) << "Encrypt context built from params (sd_key_ver=" << p_SdKeyVer << ")";
-  return true;
-}
-
-/*
- * @brief Creates a 96-byte sealed-key file from raw key material.
- */
-bool CreateSealedKey(const std::vector<unsigned char> &p_RawKeyMaterial, uint32_t p_Version, std::vector<unsigned char> &p_SealedKeyData) {
-  if (p_RawKeyMaterial.size() != SEALED_KEY_ENCRYPTED_KEY_SIZE) {
-    LOG(ERROR) << "Invalid raw key material size: expected " << SEALED_KEY_ENCRYPTED_KEY_SIZE << ", got " << p_RawKeyMaterial.size();
-    return false;
-  }
-
-  // Generate a random 16-byte IV for the sealed key.
-  std::vector<unsigned char> s_Iv(KEYMGR_AES_KEY_SIZE);
-  if (RAND_bytes(s_Iv.data(), static_cast<int>(s_Iv.size())) != 1) {
-    LOG(ERROR) << "Failed to generate random IV for sealed key";
-    return false;
-  }
-
-  if (!sealed_key::Encrypt(p_RawKeyMaterial.data(), p_RawKeyMaterial.size(), s_Iv.data(), p_Version, p_SealedKeyData)) {
+  std::array<unsigned char, c_BlockSize> s_Iv{};
+  Bytes s_Sealed;
+  if (RAND_bytes(s_Iv.data(), static_cast<int>(s_Iv.size())) != 1 || !sealed_key::Encrypt(p_RawKeyMaterial.data(), p_RawKeyMaterial.size(), s_Iv.data(), p_Version, s_Sealed)) {
     LOG(ERROR) << "Failed to create sealed key";
     return false;
   }
-
-  LOG(INFO) << "Sealed key created (version=" << p_Version << ", " << p_SealedKeyData.size() << " bytes)";
+  p_SealedKeyData = std::move(s_Sealed);
   return true;
 }
 
