@@ -1,51 +1,32 @@
-/*
- * File: sfo.cc
- *
- * Summary:
- *     Parser and serialiser for the SFO (param.sfo) format.
- *
- * Description:
- *     Implements reading, modifying, and writing SFO key-value files used to
- *     store metadata for saves and other content. Handles PUBTOOLINFO as a
- *     nested comma-separated sub-format. Sorted output matches the canonical
- *     ordering for binary compatibility.
- *
- * Responsibilities:
- *     - SFO magic validation (IsSfo)
- *     - SFO parsing (Read)
- *     - Value accessors (GetKeys, GetValue, etc.)
- *     - PUBTOOLINFO parsing and mutation
- *     - SFO data mutation (AddData, RemoveKey)
- *     - SFO serialisation (Write)
- *
- * Notes:
- *     Key table is padded to 4-byte alignment. Most functions LOG(ERROR) on
- *     failure rather than throwing. GetValue returns empty vector if key is
- *     not found.
- */
-
 // Self
 #include "sfo.h"
 
 // C
+#include <stdio.h>     // fdopen, fileno, fseeko
+#include <stdlib.h>    // mkstemp
+#include <sys/stat.h>  // fchmod, lstat, S_ISREG, stat
+#include <sys/types.h> // off_t
+#include <unistd.h>    // close, ftruncate
 
 // C++
-#include <algorithm>     // std::all_of, std::any_of, std::copy, std::copy_if, std::copy_n, std::find_if, std::sort, std::transform
+#include <algorithm>     // std::all_of, std::copy_if, std::find_if, std::max, std::sort, std::transform
 #include <cctype>        // std::isspace
+#include <cerrno>        // ENOENT, errno
 #include <cstddef>       // size_t
 #include <cstdint>       // UINT16_MAX, uint16_t, UINT32_MAX, uint32_t, uint64_t
+#include <cstdio>        // EOF, SEEK_SET, std::fclose, std::fflush, std::FILE, std::fputc, std::fwrite, std::remove, std::rename
 #include <cstring>       // std::memchr
-#include <filesystem>    // std::filesystem::exists, std::filesystem::is_regular_file, std::filesystem::path
-#include <fstream>       // std::ofstream
-#include <ios>           // std::ios::binary, std::ios::out, std::ios::trunc
-#include <iterator>      // std::back_inserter
+#include <filesystem>    // std::filesystem::path
+#include <iterator>      // std::back_inserter, std::prev
+#include <map>           // std::map
 #include <string>        // std::string, std::string::npos
+#include <string_view>   // std::string_view, std::string_view::npos
 #include <unordered_set> // std::unordered_set
 #include <utility>       // std::move
 #include <vector>        // std::vector
 
 // Other libraries
-#include <glog/logging.h> // LOG
+#include <glog/logging.h> // LOG, PLOG
 
 // This Project's
 #include "common.h" // CheckMagic
@@ -54,217 +35,173 @@
 #include "../external/banned/banned.h"
 
 namespace sfo {
+namespace {
 
-// ============================================================================
-// Validation
-// ============================================================================
+constexpr size_t c_HeaderSize{20};
+constexpr size_t c_IndexSize{16};
+constexpr uint16_t c_Binary{0x0004};
+constexpr uint16_t c_Text{0x0204};
+constexpr uint16_t c_Integer{0x0404};
+constexpr uint32_t c_Version{0x0101};
+constexpr uint32_t c_PubtoolCapacity{0x200};
+// Each distinct nonempty key takes at least two bytes, including its terminator.
+constexpr size_t c_MaxEntries{UINT16_MAX / 2 + 1};
 
-/*
- * @brief Validates that a buffer contains a well-formed SFO file.
- *
- * Checks performed (in order):
- *   1. Buffer is large enough for the magic bytes.
- *   2. Magic matches `c_SfoMagic_` ("\\x00PSF").
- *   3. Buffer is large enough for a full SfoHeader.
- *   4. Key-table and data-table offsets are within the buffer.
- *   5. The index entry array does not extend beyond the buffer.
- *   6. For each entry, `max_length >= length`.
- *   7. Expected total file size (data offset + sum of max_lengths) matches the
- *      actual buffer length.
- *
- * @param[in] p_Input    Raw SFO data.
- * @param[in] p_InputLen Length of @p p_Input.
- *
- * @return true if all checks pass.
- */
-bool IsSfo(const unsigned char *p_Input, size_t p_InputLen) {
-  if (p_InputLen < sizeof(c_SfoMagic_)) {
-    LOG(ERROR) << "Invalid size";
-    return false;
-  }
+uint16_t Read16(const unsigned char *p_Bytes) {
+  return static_cast<uint16_t>(p_Bytes[0] | (p_Bytes[1] << 8));
+}
 
-  if (!CheckMagic(p_Input, c_SfoMagic_, sizeof(c_SfoMagic_))) {
-    LOG(ERROR) << "Invalid magic";
-    return false;
-  }
+uint32_t Read32(const unsigned char *p_Bytes) {
+  return Read16(p_Bytes) | (static_cast<uint32_t>(Read16(p_Bytes + 2)) << 16);
+}
 
-  if (p_InputLen < sizeof(SfoHeader)) {
-    LOG(ERROR) << "Invalid size";
-    return false;
-  }
-
-  const SfoHeader *s_Header{reinterpret_cast<const SfoHeader *>(p_Input)};
-  if (s_Header->key_table_offset > p_InputLen || s_Header->data_table_offset > p_InputLen) {
-    LOG(ERROR) << "Header table offsets out of bounds";
-    return false;
-  }
-
-  // Verify that the full index-entry array fits within the buffer.
-  uint64_t s_IndexEnd{sizeof(SfoHeader) + (uint64_t)s_Header->num_entries * sizeof(RawSfoData)};
-  if (s_IndexEnd > p_InputLen) {
-    LOG(ERROR) << "Index entries extend beyond buffer";
-    return false;
-  }
-
-  // Compute the expected total file size by summing all max_length values.
-  uint64_t s_ExpectedLen{s_Header->data_table_offset};
-  const unsigned char *s_Cursor{p_Input + sizeof(SfoHeader)};
-  for (uint32_t i{0}; i < s_Header->num_entries; ++i) {
-    const RawSfoData *s_Raw{reinterpret_cast<const RawSfoData *>(s_Cursor)};
-    if (s_Raw->max_length < s_Raw->length) {
-      LOG(ERROR) << "Invalid entry: max_length < length";
+bool ValidText(const unsigned char *p_Data, size_t p_Size) {
+  // Restrict the first continuation byte to exclude overlong encodings, surrogate code points and values beyond U+10FFFF.
+  for (size_t i{0}; i < p_Size;) {
+    const unsigned char s_Lead{p_Data[i++]};
+    if (s_Lead == 0) {
       return false;
     }
-    s_ExpectedLen += s_Raw->max_length;
-    s_Cursor += sizeof(RawSfoData);
+    if (s_Lead < 0x80) {
+      continue;
+    }
+    if (s_Lead < 0xC2 || s_Lead > 0xF4) {
+      return false;
+    }
+    const size_t s_Count{s_Lead < 0xE0 ? 1U : s_Lead < 0xF0 ? 2U : 3U};
+    if (s_Count > p_Size - i || (s_Lead == 0xE0 && p_Data[i] < 0xA0) || (s_Lead == 0xED && p_Data[i] >= 0xA0) || (s_Lead == 0xF0 && p_Data[i] < 0x90) || (s_Lead == 0xF4 && p_Data[i] >= 0x90)) {
+      return false;
+    }
+    for (size_t j{0}; j < s_Count; ++j) {
+      if ((p_Data[i++] & 0xC0) != 0x80) {
+        return false;
+      }
+    }
   }
-
-  if (p_InputLen != s_ExpectedLen) {
-    LOG(ERROR) << "File size (" << p_InputLen << ") does not match expected (" << s_ExpectedLen << ")";
-    return false;
-  }
-
   return true;
 }
 
-// ============================================================================
-// Reading / parsing
-// ============================================================================
-
-/*
- * @brief Parses an SFO buffer into a vector of SfoData entries.
- *
- * Each entry contains the resolved key name (NUL-terminated string from the
- * key table) and the raw value bytes (from the data table, truncated to
- * `length` - padding bytes are not included).
- *
- * @param[in]  p_Input    Raw SFO data.
- * @param[in]  p_InputLen Length of @p p_Input.
- * @param[out] p_Output   Parsed entries (cleared first).
- *
- * @return true on success.
- */
-bool Read(const unsigned char *p_Input, size_t p_InputLen, std::vector<SfoData> &p_Output) {
-  bool s_ArgError{false};
-
-  if (p_Input == nullptr) {
-    LOG(ERROR) << "Input data is NULL";
-    s_ArgError = true;
-  }
-  if (p_InputLen == 0) {
-    LOG(ERROR) << "Input length is zero";
-    s_ArgError = true;
-  }
-  if (p_InputLen < sizeof(SfoHeader)) {
-    LOG(ERROR) << "Input length is too small for header";
-    s_ArgError = true;
-  }
-
-  std::vector<SfoData>().swap(p_Output);
-
-  if (s_ArgError) {
+bool ValidValue(uint16_t p_Format, uint32_t p_Length, uint32_t p_Capacity, const unsigned char *p_Value) {
+  if (p_Length > p_Capacity) {
     return false;
   }
-
-  if (!IsSfo(p_Input, p_InputLen)) {
-    LOG(ERROR) << "File is not a valid SFO!";
+  switch (p_Format) {
+  case c_Binary:
+    return true;
+  case c_Integer:
+    return p_Length == 4 && p_Capacity == 4;
+  case c_Text:
+    return p_Length != 0 && p_Value[p_Length - 1] == 0 && ValidText(p_Value, p_Length - 1);
+  default:
     return false;
   }
-
-  const SfoHeader *s_Header{reinterpret_cast<const SfoHeader *>(p_Input)};
-
-  const unsigned char *s_Base{p_Input};
-  const unsigned char *s_Cursor{s_Base + sizeof(SfoHeader)};
-  size_t s_Remaining{p_InputLen - sizeof(SfoHeader)};
-
-  // --- Pass 1: Collect raw index entries ------------------------------------
-  std::vector<RawSfoData> s_RawEntries;
-  s_RawEntries.reserve(s_Header->num_entries);
-
-  // Reserve output vector as well to avoid repeated reallocations
-  p_Output.reserve(s_Header->num_entries);
-
-  for (size_t i{0}; i < s_Header->num_entries; ++i) {
-    if (s_Remaining < sizeof(RawSfoData)) {
-      LOG(ERROR) << "Unexpected end of buffer while reading entry index";
-      return false;
-    }
-
-    const RawSfoData *s_RawPtr{reinterpret_cast<const RawSfoData *>(s_Cursor)};
-    s_RawEntries.push_back(*s_RawPtr);
-
-    s_Cursor += sizeof(RawSfoData);
-    s_Remaining -= sizeof(RawSfoData);
-  }
-
-  // Sanity check: max_length must be >= length for every entry.
-  if (std::any_of(s_RawEntries.begin(), s_RawEntries.end(), [](const RawSfoData &raw) { return raw.max_length < raw.length; })) {
-    LOG(ERROR) << "Entry max_length smaller than length";
-    return false;
-  }
-
-  // --- Pass 2: Resolve key names and copy value data ------------------------
-  for (const sfo::RawSfoData &l_Raw : s_RawEntries) {
-    SfoData s_Entry;
-    s_Entry.key_offset = l_Raw.key_offset;
-    s_Entry.format = l_Raw.format;
-    s_Entry.length = l_Raw.length;
-    s_Entry.max_length = l_Raw.max_length;
-    s_Entry.data_offset = l_Raw.data_offset;
-
-    // Resolve key name from the key table.
-    uint32_t s_KeyPos{s_Header->key_table_offset + s_Entry.key_offset};
-    if (s_KeyPos >= p_InputLen) {
-      LOG(ERROR) << "Key offset out of bounds";
-      return false;
-    }
-    const unsigned char *s_StrStart{s_Base + s_KeyPos};
-    const unsigned char *s_StrEnd{reinterpret_cast<const unsigned char *>(std::memchr(s_StrStart, '\0', p_InputLen - s_KeyPos))};
-    if (!s_StrEnd) {
-      LOG(ERROR) << "Key name not terminated";
-      return false;
-    }
-    s_Entry.key_name.assign(reinterpret_cast<const char *>(s_StrStart), s_StrEnd - s_StrStart);
-
-    // Copy value data (only `length` bytes, not the full `max_length`).
-    uint32_t s_DataPos{s_Header->data_table_offset + s_Entry.data_offset};
-    if (s_DataPos + s_Entry.length > p_InputLen) {
-      LOG(ERROR) << "Data offset/length out of bounds";
-      return false;
-    }
-    s_Entry.data.assign(s_Base + s_DataPos, s_Base + s_DataPos + s_Entry.length);
-
-    p_Output.push_back(std::move(s_Entry));
-  }
-
-  return true;
 }
 
-// ============================================================================
-// Key / value accessors
-// ============================================================================
-
-// Helper that finds a top-level entry by name.
-static std::vector<SfoData>::const_iterator FindEntry(const std::vector<SfoData> &p_Data, const std::string &p_Key) {
-  return std::find_if(p_Data.begin(), p_Data.end(), [&](const SfoData &p_Entry) { return p_Entry.key_name == p_Key; });
+bool ValidEntry(const SfoData &p_Entry) {
+  return !p_Entry.key_name.empty() && p_Entry.key_name.find('\0') == std::string::npos && p_Entry.data.size() == p_Entry.length && ValidValue(p_Entry.format, p_Entry.length, p_Entry.max_length, p_Entry.data.data());
 }
 
-// @brief Returns the list of key names from parsed SFO data.
-std::vector<std::string> GetKeys(const std::vector<SfoData> &p_Data) {
+bool Parse(const unsigned char *p_Input, size_t p_Size, std::vector<SfoData> *p_Output) {
+  if (!p_Input || p_Size < c_HeaderSize || !CheckMagic(p_Input, c_SfoMagic_, sizeof(c_SfoMagic_))) {
+    return false;
+  }
+  const uint32_t s_Version{Read32(p_Input + 4)};
+  const size_t s_Keys{Read32(p_Input + 8)};
+  const size_t s_Data{Read32(p_Input + 12)};
+  const size_t s_Count{Read32(p_Input + 16)};
+  if ((s_Version != 0x0100 && s_Version != c_Version) || s_Count > c_MaxEntries || s_Keys < c_HeaderSize + s_Count * c_IndexSize || s_Data < s_Keys || s_Data > p_Size) {
+    return false;
+  }
+
+  std::unordered_set<std::string_view> s_Names;
+  std::map<size_t, size_t> s_Ranges;
+  size_t s_End{s_Data};
+  if (p_Output) {
+    p_Output->reserve(s_Count);
+  }
+  for (size_t i{0}; i < s_Count; ++i) {
+    const auto *s_Index{p_Input + c_HeaderSize + i * c_IndexSize};
+    const uint16_t s_KeyOffset{Read16(s_Index)};
+    const uint16_t s_Format{Read16(s_Index + 2)};
+    uint32_t s_Length{Read32(s_Index + 4)};
+    const uint32_t s_Capacity{Read32(s_Index + 8)};
+    const uint32_t s_Offset{Read32(s_Index + 12)};
+    if (s_KeyOffset >= s_Data - s_Keys || s_Offset > p_Size - s_Data || s_Length > s_Capacity) {
+      return false;
+    }
+    const auto *s_Key{reinterpret_cast<const char *>(p_Input + s_Keys + s_KeyOffset)};
+    if (*s_Key == '\0' || (s_KeyOffset && s_Key[-1] != '\0')) {
+      return false;
+    }
+    const auto *s_Nul{static_cast<const char *>(std::memchr(s_Key, 0, s_Data - s_Keys - s_KeyOffset))};
+    if (!s_Nul || !s_Names.emplace(s_Key, static_cast<size_t>(s_Nul - s_Key)).second) {
+      return false;
+    }
+
+    // Reservations can appear out of index order. Check both neighbors before touching the payload, including the unused part of each reservation.
+    const size_t s_Start{s_Data + s_Offset};
+    if (s_Start % 4 != 0 || s_Capacity > p_Size - s_Start) {
+      return false;
+    }
+    if (s_Capacity) {
+      const auto s_Next{s_Ranges.lower_bound(s_Start)};
+      if ((s_Next != s_Ranges.end() && s_Next->first < s_Start + s_Capacity) || (s_Next != s_Ranges.begin() && std::prev(s_Next)->second > s_Start)) {
+        return false;
+      }
+      s_Ranges.emplace_hint(s_Next, s_Start, s_Start + s_Capacity);
+    }
+    s_End = std::max(s_End, s_Start + s_Capacity);
+    const auto *s_Value{p_Input + s_Start};
+    // Older save-tool files counted only the text bytes. Accept a terminator directly after them only when it belongs to this reservation.
+    if (s_Format == c_Text && s_Length < s_Capacity && (!s_Length || s_Value[s_Length - 1] != 0) && s_Value[s_Length] == 0) {
+      ++s_Length;
+    }
+    if (!ValidValue(s_Format, s_Length, s_Capacity, s_Value)) {
+      return false;
+    }
+    if (p_Output) {
+      p_Output->push_back({std::string(s_Key, s_Nul), s_KeyOffset, s_Format, s_Length, s_Capacity, s_Offset, {s_Value, s_Value + s_Length}});
+    }
+  }
+  return s_End == p_Size;
+}
+
+template <typename Entry>
+auto FindEntry(const std::vector<Entry> &p_Data, const std::string &p_Key) {
+  return std::find_if(p_Data.begin(), p_Data.end(), [&](const Entry &p_Entry) { return p_Entry.key_name == p_Key; });
+}
+
+template <typename Entry>
+std::vector<std::string> Keys(const std::vector<Entry> &p_Data) {
   std::vector<std::string> s_Keys;
   s_Keys.reserve(p_Data.size());
-  std::transform(p_Data.begin(), p_Data.end(), std::back_inserter(s_Keys), [](const SfoData &p_Entry) { return p_Entry.key_name; });
-
+  std::transform(p_Data.begin(), p_Data.end(), std::back_inserter(s_Keys), [](const Entry &p_Entry) { return p_Entry.key_name; });
   return s_Keys;
 }
 
-/*
- * @brief Returns the format tag for a key (0x0004, 0x0204, or 0x0404).
- *
- * @return The format tag, or 0 if the key is not found.
- */
+} // namespace
+
+bool IsSfo(const unsigned char *p_Input, size_t p_InputLen) {
+  return Parse(p_Input, p_InputLen, nullptr);
+}
+
+bool Read(const unsigned char *p_Input, size_t p_InputLen, std::vector<SfoData> &p_Output) {
+  std::vector<SfoData> s_Result;
+  if (!Parse(p_Input, p_InputLen, &s_Result)) {
+    LOG(ERROR) << "Invalid SFO header, index or value data";
+    p_Output.clear();
+    return false;
+  }
+  p_Output = std::move(s_Result);
+  return true;
+}
+
+std::vector<std::string> GetKeys(const std::vector<SfoData> &p_Data) {
+  return Keys(p_Data);
+}
+
 uint16_t GetFormat(const std::string &p_Key, const std::vector<SfoData> &p_Data) {
-  std::vector<sfo::SfoData>::const_iterator s_Iterator{FindEntry(p_Data, p_Key)};
+  const auto s_Iterator{FindEntry(p_Data, p_Key)};
   if (s_Iterator != p_Data.end()) {
     return s_Iterator->format;
   }
@@ -279,7 +216,7 @@ uint16_t GetFormat(const std::string &p_Key, const std::vector<SfoData> &p_Data)
  * @return The length, or 0 if the key is not found.
  */
 uint32_t GetLength(const std::string &p_Key, const std::vector<SfoData> &p_Data) {
-  std::vector<sfo::SfoData>::const_iterator s_Iterator{FindEntry(p_Data, p_Key)};
+  const auto s_Iterator{FindEntry(p_Data, p_Key)};
   if (s_Iterator != p_Data.end()) {
     return s_Iterator->length;
   }
@@ -294,7 +231,7 @@ uint32_t GetLength(const std::string &p_Key, const std::vector<SfoData> &p_Data)
  * @return The max_length, or 0 if the key is not found.
  */
 uint32_t GetMaxLength(const std::string &p_Key, const std::vector<SfoData> &p_Data) {
-  std::vector<sfo::SfoData>::const_iterator s_Iterator{FindEntry(p_Data, p_Key)};
+  const auto s_Iterator{FindEntry(p_Data, p_Key)};
   if (s_Iterator != p_Data.end()) {
     return s_Iterator->max_length;
   }
@@ -310,463 +247,264 @@ uint32_t GetMaxLength(const std::string &p_Key, const std::vector<SfoData> &p_Da
  *         found.
  */
 std::vector<unsigned char> GetValue(const std::string &p_Key, const std::vector<SfoData> &p_Data) {
-  std::vector<sfo::SfoData>::const_iterator s_Iterator{FindEntry(p_Data, p_Key)};
-  if (s_Iterator != p_Data.end()) {
-    // Copy only the valid range of data bytes.
-    return std::vector<unsigned char>(s_Iterator->data.begin(), s_Iterator->data.begin() + s_Iterator->length);
+  const auto s_Entry{FindEntry(p_Data, p_Key)};
+  if (s_Entry == p_Data.end() || s_Entry->length > s_Entry->data.size()) {
+    LOG(ERROR) << "Missing or truncated SFO value for " << p_Key;
+    return {};
   }
-  LOG(ERROR) << "Could not find key";
-
-  return {};
+  return {s_Entry->data.begin(), s_Entry->data.begin() + s_Entry->length};
 }
 
-// ============================================================================
-// PUBTOOLINFO sub-key helpers
-// ============================================================================
-
-/*
- * @brief Parses the PUBTOOLINFO SFO entry into individual key=value pairs.
- *
- * PUBTOOLINFO is stored as a single comma-separated UTF-8 string with entries
- * like `c_date=2023-01-01,sdk_ver=09508001`. This function splits the string
- * and returns a vector of SfoPubtoolInfoIndex.
- *
- * @return Empty vector if PUBTOOLINFO is not present.
- */
-std::vector<SfoPubtoolInfoIndex> ReadPubtoolData(const std::vector<SfoData> &p_Data) {
-  std::vector<SfoPubtoolInfoIndex> s_PubtoolData;
-  std::vector<sfo::SfoData>::const_iterator s_Iterator{FindEntry(p_Data, "PUBTOOLINFO")};
-  if (s_Iterator == p_Data.end()) {
-    return s_PubtoolData;
-  }
-
-  std::vector<unsigned char> s_Buffer{GetValue("PUBTOOLINFO", p_Data)};
-  std::string s_Str(s_Buffer.begin(), s_Buffer.end());
-
-  size_t l_Start{0};
-  while (l_Start < s_Str.size()) {
-    size_t s_Comma{s_Str.find(',', l_Start)};
-    size_t s_Len{(s_Comma == std::string::npos) ? s_Str.size() - l_Start : s_Comma - l_Start};
-    std::string s_Pair{s_Str.substr(l_Start, s_Len)};
-    size_t s_Equals{s_Pair.find('=')};
-
-    if (s_Equals != std::string::npos) {
-      SfoPubtoolInfoIndex s_Temp;
-      s_Temp.key_name = s_Pair.substr(0, s_Equals);
-      s_Temp.value = s_Pair.substr(s_Equals + 1);
-      s_PubtoolData.push_back(s_Temp);
-    }
-
-    if (s_Comma == std::string::npos) {
-      break;
-    }
-    l_Start = s_Comma + 1;
-  }
-
-  return s_PubtoolData;
-}
-
-// @brief Returns the list of sub-key names within PUBTOOLINFO.
-std::vector<std::string> GetPubtoolKeys(const std::vector<SfoPubtoolInfoIndex> &p_Data) {
-  std::vector<std::string> s_Keys;
-  s_Keys.reserve(p_Data.size());
-  std::transform(p_Data.begin(), p_Data.end(), std::back_inserter(s_Keys), [](const SfoPubtoolInfoIndex &p_Entry) { return p_Entry.key_name; });
-
-  return s_Keys;
-}
-
-/*
- * @brief Returns the value for a PUBTOOLINFO sub-key.
- *
- * @return The value string, or empty if the sub-key is not found.
- */
-std::string GetPubtoolValue(const std::string &p_Key, const std::vector<SfoPubtoolInfoIndex> &p_Data) {
-  std::vector<sfo::SfoPubtoolInfoIndex>::const_iterator s_Iterator{std::find_if(p_Data.begin(), p_Data.end(), [&](const SfoPubtoolInfoIndex &p_Entry) { return p_Entry.key_name == p_Key; })};
-  if (s_Iterator != p_Data.end()) {
-    return s_Iterator->value;
-  }
-  LOG(ERROR) << "Could not find key";
-
-  return {};
-}
-
-// ============================================================================
-// Entry construction helpers
-// ============================================================================
-
-/*
- * @brief Constructs an SfoData entry from individual fields.
- *
- * @param p_KeyName   SFO key name (e.g. "TITLE_ID").
- * @param p_Format    Format string: "special", "utf-8", or "integer".
- * @param p_Length    Actual data length.
- * @param p_MaxLength Maximum (padded) length.
- * @param p_Data      Raw value bytes.
- *
- * @note key_offset and data_offset are set to 0; they are recomputed during
- *       Write().
- */
 SfoData BuildData(const std::string &p_KeyName, const std::string &p_Format, uint32_t p_Length, uint32_t p_MaxLength, const std::vector<unsigned char> &p_Data) {
-  SfoData s_NewData;
-  s_NewData.key_name = p_KeyName;
-  s_NewData.key_offset = 0;
-  s_NewData.data_offset = 0;
+  SfoData s_Entry{p_KeyName, 0, 0, p_Length, p_MaxLength, 0, p_Data};
   if (p_Format == "special") {
-    s_NewData.format = 0x0004;
-  } else if (p_Format == "utf-8") {
-    s_NewData.format = 0x0204;
+    s_Entry.format = c_Binary;
   } else if (p_Format == "integer") {
-    s_NewData.format = 0x0404;
-  } else {
-    LOG(ERROR) << "Unknown SFO format type!";
+    s_Entry.format = c_Integer;
+  } else if (p_Format == "utf-8") {
+    s_Entry.format = c_Text;
+    if ((p_Data.empty() || p_Data.back() != 0) && p_Data.size() < UINT32_MAX && p_Length <= p_MaxLength && (p_Length == p_Data.size() || p_Length == p_Data.size() + 1)) {
+      s_Entry.data.push_back(0);
+      s_Entry.length = static_cast<uint32_t>(s_Entry.data.size());
+      // Legacy callers pass the byte count of the unterminated string for both sizes.
+      s_Entry.max_length = std::max(s_Entry.length, p_MaxLength);
+    }
   }
-  if (p_Length > p_MaxLength) {
-    LOG(ERROR) << "Input `length` of SFO entry must be <= input `max_length`!";
+  if (!ValidEntry(s_Entry)) {
+    LOG(ERROR) << "Invalid SFO entry " << p_KeyName << " (format " << p_Format << ", length " << p_Length << ", capacity " << p_MaxLength << ", supplied " << p_Data.size() << " bytes)";
+    return {};
   }
-  s_NewData.length = p_Length;
-  s_NewData.max_length = p_MaxLength;
-  if (p_Data.size() > p_Length) {
-    LOG(ERROR) << "Input SFO data is larger than the `length`";
-  }
-  s_NewData.data = p_Data;
-
-  return s_NewData;
+  return s_Entry;
 }
 
-// @brief Constructs a PUBTOOLINFO sub-key entry.
-SfoPubtoolInfoIndex BuildPubtoolData(const std::string &p_Key, const std::string &p_Value) {
-  SfoPubtoolInfoIndex s_NewData;
-  s_NewData.key_name = p_Key;
-  s_NewData.value = p_Value;
-
-  return s_NewData;
-}
-
-// ============================================================================
-// Add / remove operations
-// ============================================================================
-
-/*
- * @brief Adds (or replaces) a top-level SFO entry.
- *
- * If an entry with the same key name already exists, it is removed first. The
- * new entry is appended at the end; ordering is restored during Write().
- *
- * @return A new vector containing the updated entries.
- */
-std::vector<SfoData> AddData(const SfoData &p_Add, const std::vector<SfoData> &p_Current) {
-  if (p_Add.format != 0x0004 && p_Add.format != 0x0204 && p_Add.format != 0x0404) {
-    LOG(ERROR) << "Unknown SFO format type!";
-  }
-  if (p_Add.length > p_Add.max_length) {
-    LOG(ERROR) << "Input `length` of SFO entry must be <= input `max_length`!";
-  }
-  if (p_Add.data.size() > p_Add.length) {
-    LOG(ERROR) << "Input SFO data is larger than the `length`";
-  }
-  std::vector<SfoData> s_NewData{RemoveKey(p_Add.key_name, p_Current)};
-  s_NewData.push_back(p_Add);
-
-  return s_NewData;
-}
-
-/*
- * @brief Adds or replaces a PUBTOOLINFO sub-key.
- *
- * Re-serialises the entire PUBTOOLINFO CSV string:
- *   1. Removes any existing sub-key with the same name.
- *   2. Adds the new sub-key.
- *   3. Rebuilds the CSV and writes it back as a "PUBTOOLINFO" SFO entry.
- *
- * @return A new vector containing the updated SFO entries.
- */
-std::vector<SfoData> AddPubtoolData(const SfoPubtoolInfoIndex &p_Add, const std::vector<SfoData> &p_Current) {
-  // Remove any existing entry with the same sub-key, then parse whatever
-  // PUBTOOLINFO remains.
-  std::vector<SfoData> s_NewData{RemovePubtoolKey(p_Add.key_name, p_Current)};
-  std::vector<SfoPubtoolInfoIndex> s_PubtoolData{ReadPubtoolData(s_NewData)};
-
-  // Insert the new/updated sub-key.
-  s_PubtoolData.push_back(p_Add);
-
-  // Rebuild the PUBTOOLINFO CSV string.
-  std::vector<unsigned char> s_NewValue;
-  for (const sfo::SfoPubtoolInfoIndex &l_Entry : s_PubtoolData) {
-    std::copy(l_Entry.key_name.begin(), l_Entry.key_name.end(), std::back_inserter(s_NewValue));
-    s_NewValue.push_back('=');
-    std::copy(l_Entry.value.begin(), l_Entry.value.end(), std::back_inserter(s_NewValue));
-    s_NewValue.push_back(',');
-  }
-  // Remove trailing comma.
-  if (!s_NewValue.empty()) {
-    s_NewValue.pop_back();
-  }
-  if (s_NewValue.size() > 0x200) {
-    LOG(ERROR) << "New PUBTOOLINFO key is too large (> 0x200)!";
-  }
-  SfoData s_NewEntry{BuildData("PUBTOOLINFO", "utf-8", s_NewValue.size(), 0x200, s_NewValue)};
-  s_NewData = AddData(s_NewEntry, s_NewData);
-
-  return s_NewData;
-}
-
-/*
- * @brief Removes a top-level SFO key.
- *
- * @return A new vector with the specified key omitted.
- */
 std::vector<SfoData> RemoveKey(const std::string &p_RemoveKey, const std::vector<SfoData> &p_Current) {
-  std::vector<SfoData> s_NewData;
-  std::copy_if(p_Current.begin(), p_Current.end(), std::back_inserter(s_NewData), [&](const SfoData &p_Entry) { return p_Entry.key_name != p_RemoveKey; });
-  return s_NewData;
+  std::vector<SfoData> s_Result;
+  s_Result.reserve(p_Current.size());
+  std::copy_if(p_Current.begin(), p_Current.end(), std::back_inserter(s_Result), [&](const SfoData &p_Entry) { return p_Entry.key_name != p_RemoveKey; });
+  return s_Result;
 }
 
-/*
- * @brief Removes a PUBTOOLINFO sub-key.
- *
- * Parses the PUBTOOLINFO CSV, removes the specified sub-key, rebuilds the CSV,
- * and re-inserts the PUBTOOLINFO SFO entry.
- *
- * @return A new vector with the PUBTOOLINFO entry updated.
- */
-std::vector<SfoData> RemovePubtoolKey(const std::string &p_RemoveKey, const std::vector<SfoData> &p_Current) {
-  if (FindEntry(p_Current, "PUBTOOLINFO") == p_Current.end()) {
+std::vector<SfoData> AddData(const SfoData &p_Add, const std::vector<SfoData> &p_Current) {
+  if (!ValidEntry(p_Add)) {
+    LOG(ERROR) << "Invalid SFO replacement entry";
     return p_Current;
   }
-  std::vector<SfoPubtoolInfoIndex> s_PubtoolData{ReadPubtoolData(p_Current)};
-  std::vector<SfoPubtoolInfoIndex> s_NewPubtoolData;
-  std::copy_if(s_PubtoolData.begin(), s_PubtoolData.end(), std::back_inserter(s_NewPubtoolData), [&](const SfoPubtoolInfoIndex &p_Idx) { return p_Idx.key_name != p_RemoveKey; });
+  auto s_Result{RemoveKey(p_Add.key_name, p_Current)};
+  s_Result.push_back(p_Add);
+  return s_Result;
+}
 
-  // Rebuild the CSV.
-  std::vector<unsigned char> s_NewValue;
-  for (const sfo::SfoPubtoolInfoIndex &l_Entry : s_NewPubtoolData) {
-    std::copy(l_Entry.key_name.begin(), l_Entry.key_name.end(), std::back_inserter(s_NewValue));
-    s_NewValue.push_back('=');
-    std::copy(l_Entry.value.begin(), l_Entry.value.end(), std::back_inserter(s_NewValue));
-    s_NewValue.push_back(',');
-  }
-  if (!s_NewValue.empty()) {
-    s_NewValue.pop_back();
-  }
+namespace {
 
-  // If removing the last sub-key, drop the entire PUBTOOLINFO entry rather
-  // than leaving an empty placeholder.
-  if (s_NewValue.empty()) {
+bool ParsePubtool(const SfoData &p_Entry, std::vector<SfoPubtoolInfoIndex> &p_Result) {
+  if (p_Entry.format != c_Text || !ValidEntry(p_Entry)) {
+    return false;
+  }
+  std::string_view s_Text{reinterpret_cast<const char *>(p_Entry.data.data()), p_Entry.data.size() - 1};
+  std::unordered_set<std::string_view> s_Names;
+  while (!s_Text.empty()) {
+    const auto s_Comma{s_Text.find(',')};
+    const auto s_Field{s_Text.substr(0, s_Comma)};
+    const auto s_Equals{s_Field.find('=')};
+    if (s_Equals == 0 || s_Equals == std::string_view::npos || !s_Names.insert(s_Field.substr(0, s_Equals)).second) {
+      return false;
+    }
+    p_Result.push_back({std::string(s_Field.substr(0, s_Equals)), std::string(s_Field.substr(s_Equals + 1))});
+    if (s_Comma == std::string_view::npos) {
+      break;
+    }
+    s_Text.remove_prefix(s_Comma + 1);
+  }
+  return true;
+}
+
+std::vector<SfoData> EditPubtool(const std::string &p_Key, const std::string *p_Value, const std::vector<SfoData> &p_Current) {
+  const auto s_Entry{FindEntry(p_Current, "PUBTOOLINFO")};
+  std::vector<SfoPubtoolInfoIndex> s_Fields;
+  if (s_Entry != p_Current.end() && !ParsePubtool(*s_Entry, s_Fields)) {
+    LOG(ERROR) << "Cannot edit malformed PUBTOOLINFO";
+    return p_Current;
+  }
+  if (p_Key.empty() || p_Key.find_first_of(",=") != std::string::npos || (p_Value && p_Value->find(',') != std::string::npos)) {
+    LOG(ERROR) << "Invalid PUBTOOLINFO field";
+    return p_Current;
+  }
+  const auto s_Old{FindEntry(s_Fields, p_Key)};
+  if (s_Old != s_Fields.end()) {
+    s_Fields.erase(s_Old);
+  } else if (!p_Value) {
+    return p_Current;
+  }
+  if (p_Value) {
+    s_Fields.push_back({p_Key, *p_Value});
+  }
+  if (s_Fields.empty()) {
     return RemoveKey("PUBTOOLINFO", p_Current);
   }
-
-  if (s_NewValue.size() > 0x200) {
-    LOG(ERROR) << "New PUBTOOLINFO key is too large (> 0x200)!";
+  const uint32_t s_Capacity{s_Entry == p_Current.end() ? c_PubtoolCapacity : s_Entry->max_length};
+  std::vector<unsigned char> s_Bytes;
+  for (const auto &l_Field : s_Fields) {
+    if (!s_Bytes.empty()) {
+      s_Bytes.push_back(',');
+    }
+    s_Bytes.insert(s_Bytes.end(), l_Field.key_name.begin(), l_Field.key_name.end());
+    s_Bytes.push_back('=');
+    s_Bytes.insert(s_Bytes.end(), l_Field.value.begin(), l_Field.value.end());
   }
-  SfoData s_NewEntry{BuildData("PUBTOOLINFO", "utf-8", s_NewValue.size(), 0x200, s_NewValue)};
-  std::vector<SfoData> new_data{AddData(s_NewEntry, p_Current)};
-
-  return new_data;
+  if (s_Bytes.size() >= s_Capacity) {
+    LOG(ERROR) << "PUBTOOLINFO exceeds its reserved space";
+    return p_Current;
+  }
+  s_Bytes.push_back(0);
+  return AddData({"PUBTOOLINFO", 0, c_Text, static_cast<uint32_t>(s_Bytes.size()), s_Capacity, 0, std::move(s_Bytes)}, p_Current);
 }
 
-// ============================================================================
-// Writing / serialisation
-// ============================================================================
+} // namespace
 
-/*
- * @brief Comparator for sorting SFO entries by key name.
- *
- * Used by Write() to produce alphabetically-ordered output consistent with the
- * PS4 firmware's ordering.
- */
+std::vector<SfoPubtoolInfoIndex> ReadPubtoolData(const std::vector<SfoData> &p_Data) {
+  std::vector<SfoPubtoolInfoIndex> s_Result;
+  const auto s_Entry{FindEntry(p_Data, "PUBTOOLINFO")};
+  if (s_Entry != p_Data.end() && !ParsePubtool(*s_Entry, s_Result)) {
+    LOG(ERROR) << "Malformed PUBTOOLINFO";
+    return {};
+  }
+  return s_Result;
+}
+
+std::vector<std::string> GetPubtoolKeys(const std::vector<SfoPubtoolInfoIndex> &p_Data) {
+  return Keys(p_Data);
+}
+
+std::string GetPubtoolValue(const std::string &p_Key, const std::vector<SfoPubtoolInfoIndex> &p_Data) {
+  const auto s_Entry{FindEntry(p_Data, p_Key)};
+  return s_Entry == p_Data.end() ? std::string{} : s_Entry->value;
+}
+
+SfoPubtoolInfoIndex BuildPubtoolData(const std::string &p_Key, const std::string &p_Value) {
+  return {p_Key, p_Value};
+}
+
+std::vector<SfoData> AddPubtoolData(const SfoPubtoolInfoIndex &p_Add, const std::vector<SfoData> &p_Current) {
+  return EditPubtool(p_Add.key_name, &p_Add.value, p_Current);
+}
+
+std::vector<SfoData> RemovePubtoolKey(const std::string &p_RemoveKey, const std::vector<SfoData> &p_Current) {
+  return EditPubtool(p_RemoveKey, nullptr, p_Current);
+}
+
 bool CompareSfoData(const SfoData &p_Data1, const SfoData &p_Data2) {
-  return (p_Data1.key_name.compare(p_Data2.key_name) < 0);
+  return p_Data1.key_name < p_Data2.key_name;
 }
 
-/*
- * @brief Serialises a set of SfoData entries to an SFO file on disk.
- *
- * Steps:
- *   1. Validate all entries (format, length, data size, no duplicate keys).
- *   2. Sort entries by key name (case-sensitive lexicographic).
- *   3. Compute key and data table offsets.
- *   4. Build the header with correct table offsets and entry count.
- *   5. Write header -> index entries -> key table (4-byte aligned) -> data
- *      table.
- *
- * @param[in] p_Data Vector of SFO entries to write.
- * @param[in] p_Path Output file path.
- *
- * @note Overwrites the file if it already exists.
- */
-void Write(const std::vector<SfoData> &p_Data, const std::string &p_Path) {
-  if (p_Path.empty() || std::all_of(p_Path.begin(), p_Path.end(), [](char c) { return std::isspace(c); })) {
-    LOG(ERROR) << "Empty path argument!";
-    return;
-  }
+namespace {
 
-  std::filesystem::path s_OutputPath(p_Path);
-  if (std::filesystem::exists(s_OutputPath) && !std::filesystem::is_regular_file(s_OutputPath)) {
-    LOG(ERROR) << "Output path exists, but is not a file!";
-    return;
-  }
+uint64_t Align4(uint64_t p_Size) {
+  return (p_Size + 3) & ~uint64_t{3};
+}
 
-  std::ofstream s_OutputFile(s_OutputPath, std::ios::out | std::ios::trunc | std::ios::binary);
-  if (!s_OutputFile || !s_OutputFile.good()) {
-    s_OutputFile.close();
-    LOG(ERROR) << ("Cannot open output file: " + p_Path);
-    return;
-  }
+bool Put16(std::FILE *p_File, uint16_t p_Value) {
+  return std::fputc(p_Value & 0xFF, p_File) != EOF && std::fputc(p_Value >> 8, p_File) != EOF;
+}
 
-  // --- Validate: no duplicate key names -------------------------------------
-  {
-    // Use a hash set to detect duplicates in O(n) time rather than quadratic
-    // nested loops. Sorting later already orders entries, but a pre-check
-    // prevents confusing logs when upstream data is invalid.
-    std::unordered_set<std::string> s_Seen;
-    for (const sfo::SfoData &l_Entry : p_Data) {
-      if (!s_Seen.insert(l_Entry.key_name).second) {
-        LOG(ERROR) << "Duplicate key name found in SFO!";
-      }
+bool Put32(std::FILE *p_File, uint32_t p_Value) {
+  return Put16(p_File, static_cast<uint16_t>(p_Value)) && Put16(p_File, static_cast<uint16_t>(p_Value >> 16));
+}
+
+bool Serialize(std::FILE *p_File, const std::vector<const SfoData *> &p_Entries, uint32_t p_Keys, uint32_t p_Data, uint32_t p_Size) {
+  if (std::fwrite(c_SfoMagic_, 1, sizeof(c_SfoMagic_), p_File) != sizeof(c_SfoMagic_) || !Put32(p_File, c_Version) || !Put32(p_File, p_Keys) || !Put32(p_File, p_Data) || !Put32(p_File, static_cast<uint32_t>(p_Entries.size()))) {
+    return false;
+  }
+  uint32_t s_KeyOffset{0};
+  uint32_t s_Offset{0};
+  for (const auto *l_Entry : p_Entries) {
+    s_Offset = static_cast<uint32_t>(Align4(s_Offset));
+    if (!Put16(p_File, static_cast<uint16_t>(s_KeyOffset)) || !Put16(p_File, l_Entry->format) || !Put32(p_File, l_Entry->length) || !Put32(p_File, l_Entry->max_length) || !Put32(p_File, s_Offset)) {
+      return false;
+    }
+    s_KeyOffset += static_cast<uint32_t>(l_Entry->key_name.size() + 1);
+    s_Offset += l_Entry->max_length;
+  }
+  for (const auto *l_Entry : p_Entries) {
+    const size_t s_Size{l_Entry->key_name.size() + 1};
+    if (std::fwrite(l_Entry->key_name.c_str(), 1, s_Size, p_File) != s_Size) {
+      return false;
     }
   }
-
-  // --- Validate and copy entries, clearing stale offsets --------------------
-  std::vector<SfoData> s_NewData;
-  s_NewData.reserve(p_Data.size());
-  for (const sfo::SfoData &l_Entry : p_Data) {
-    if (l_Entry.format != 0x0004 && l_Entry.format != 0x0204 && l_Entry.format != 0x0404) {
-      s_OutputFile.close();
-      LOG(ERROR) << "Unknown SFO format type!";
-      return;
+  // The new file starts empty. Seeking over gaps and extending the final reservation provides zero padding without allocating a capacity-sized buffer.
+  uint64_t s_Position{p_Data};
+  for (const auto *l_Entry : p_Entries) {
+    s_Position = Align4(s_Position);
+    if (l_Entry->length && (fseeko(p_File, static_cast<off_t>(s_Position), SEEK_SET) != 0 || std::fwrite(l_Entry->data.data(), 1, l_Entry->length, p_File) != l_Entry->length)) {
+      return false;
     }
-    if (l_Entry.length > l_Entry.max_length) {
-      s_OutputFile.close();
-      LOG(ERROR) << "Input `length` of SFO entry must be <= input `max_length`!";
-      return;
+    s_Position += l_Entry->max_length;
+  }
+  return std::fflush(p_File) == 0 && ftruncate(fileno(p_File), p_Size) == 0;
+}
+
+} // namespace
+
+bool Write(const std::vector<SfoData> &p_Data, const std::string &p_Path) {
+  if (p_Data.size() > c_MaxEntries || p_Path.find('\0') != std::string::npos || std::all_of(p_Path.begin(), p_Path.end(), [](unsigned char p_Char) { return std::isspace(p_Char); })) {
+    LOG(ERROR) << "Invalid SFO output path or entry count";
+    return false;
+  }
+
+  std::vector<const SfoData *> s_Entries;
+  s_Entries.reserve(p_Data.size());
+  std::transform(p_Data.begin(), p_Data.end(), std::back_inserter(s_Entries), [](const SfoData &p_Entry) { return &p_Entry; });
+  std::sort(s_Entries.begin(), s_Entries.end(), [](const auto *p_Left, const auto *p_Right) { return CompareSfoData(*p_Left, *p_Right); });
+
+  const uint64_t s_Keys{c_HeaderSize + c_IndexSize * s_Entries.size()};
+  uint64_t s_KeyBytes{0};
+  uint64_t s_DataBytes{0};
+  const SfoData *s_Previous{nullptr};
+  for (const auto *l_Entry : s_Entries) {
+    if (!ValidEntry(*l_Entry) || (s_Previous && s_Previous->key_name == l_Entry->key_name) || s_KeyBytes > UINT16_MAX || l_Entry->key_name.size() >= UINT32_MAX) {
+      LOG(ERROR) << "Invalid or duplicate SFO entry or unrepresentable key offset";
+      return false;
     }
-    if (l_Entry.data.size() > l_Entry.length) {
-      s_OutputFile.close();
-      LOG(ERROR) << "Input SFO data is larger than the `length";
-      return;
+    s_Previous = l_Entry;
+    s_KeyBytes += l_Entry->key_name.size() + 1;
+    s_DataBytes = Align4(s_DataBytes) + l_Entry->max_length;
+  }
+  const uint64_t s_Data{Align4(s_Keys + s_KeyBytes)};
+  const uint64_t s_Size{s_Data + s_DataBytes};
+  if (s_Size > UINT32_MAX) {
+    LOG(ERROR) << "SFO file exceeds 32-bit offsets";
+    return false;
+  }
+
+  struct stat s_Status {};
+  const bool s_Exists{lstat(p_Path.c_str(), &s_Status) == 0};
+  if ((s_Exists && !S_ISREG(s_Status.st_mode)) || (!s_Exists && errno != ENOENT)) {
+    LOG(ERROR) << "Invalid SFO destination";
+    return false;
+  }
+  std::string s_Temporary{(std::filesystem::path(p_Path).parent_path() / ".sfo-XXXXXX").string()};
+  const int s_Fd{mkstemp(s_Temporary.data())}; // Flawfinder: ignore - POSIX mkstemp creates an exclusive file with mode 0600 and we retain its descriptor.
+  if (s_Fd < 0) {
+    PLOG(ERROR) << "Cannot create temporary SFO";
+    return false;
+  }
+  std::FILE *s_File{fdopen(s_Fd, "wb")};
+  bool s_Ok{false};
+  if (s_File) {
+    s_Ok = Serialize(s_File, s_Entries, static_cast<uint32_t>(s_Keys), static_cast<uint32_t>(s_Data), static_cast<uint32_t>(s_Size)) && (!s_Exists || fchmod(s_Fd, s_Status.st_mode & 0777) == 0);
+    if (std::fclose(s_File) != 0) {
+      s_Ok = false;
     }
-    // Copy and clear offsets - they will be recomputed below.
-    sfo::SfoData l_Copy{l_Entry};
-    l_Copy.key_offset = 0;
-    l_Copy.data_offset = 0;
-    s_NewData.push_back(std::move(l_Copy));
+  } else if (close(s_Fd) != 0) {
+    PLOG(ERROR) << "Cannot close temporary SFO";
   }
-
-  // --- Sort entries by key name (matches PS4 firmware ordering) -------------
-  std::sort(s_NewData.begin(), s_NewData.end(), CompareSfoData);
-
-  // --- Compute key_offset and data_offset for each entry --------------------
-  uint32_t s_TotalKeyOffset{0};
-  uint32_t s_TotalDataOffset{0};
-
-  for (sfo::SfoData &l_Entry : s_NewData) {
-    if (s_TotalKeyOffset > UINT16_MAX) {
-      LOG(ERROR) << "Key table offset overflow (too many/large keys)";
+  if (!s_Ok || std::rename(s_Temporary.c_str(), p_Path.c_str()) != 0) {
+    PLOG(ERROR) << "Cannot finish SFO output";
+    if (std::remove(s_Temporary.c_str()) != 0) {
+      PLOG(ERROR) << "Cannot remove temporary SFO";
     }
-    l_Entry.key_offset = static_cast<uint16_t>(s_TotalKeyOffset);
-    // +1 for the NULL terminator.
-    s_TotalKeyOffset += static_cast<uint32_t>(l_Entry.key_name.size()) + 1;
-
-    l_Entry.data_offset = s_TotalDataOffset;
-    if (s_TotalDataOffset > UINT32_MAX - l_Entry.max_length) {
-      LOG(ERROR) << "Data table offset overflow (too many/large entries)";
-    }
-    s_TotalDataOffset += l_Entry.max_length;
+    return false;
   }
-
-  // Pad key table length to a 4-byte boundary.
-  while (s_TotalKeyOffset % 0x4 != 0) {
-    s_TotalKeyOffset++;
-  }
-
-  // --- Build the SFO header -------------------------------------------------
-  SfoHeader s_Header;
-  static_assert(sizeof(s_Header.magic) == sizeof(c_SfoMagic_), "magic size mismatch");
-  std::copy_n(c_SfoMagic_, sizeof(s_Header.magic), reinterpret_cast<char *>(&s_Header.magic));
-  s_Header.version = 0x00000101;
-
-  uint64_t s_KeyTableOffU{static_cast<uint64_t>(s_NewData.size()) * 0x10 + sizeof(s_Header)};
-  if (s_KeyTableOffU > UINT32_MAX) {
-    LOG(ERROR) << "Header key_table_offset overflow";
-  }
-  s_Header.key_table_offset = static_cast<uint32_t>(s_KeyTableOffU);
-
-  uint64_t s_DataTableOffU{static_cast<uint64_t>(s_Header.key_table_offset) + s_TotalKeyOffset};
-  if (s_DataTableOffU > UINT32_MAX) {
-    LOG(ERROR) << "Header data_table_offset overflow";
-  }
-  s_Header.data_table_offset = static_cast<uint32_t>(s_DataTableOffU);
-
-  s_Header.num_entries = s_NewData.size();
-
-  // --- Serialise directly to the output file, avoiding any temporary
-  // buffers. Layout:
-  //   header | index entries | key table | data table
-
-  // Header.
-  s_OutputFile.write(reinterpret_cast<const char *>(&s_Header), sizeof(s_Header));
-  if (!s_OutputFile) {
-    LOG(ERROR) << "I/O error writing header";
-    s_OutputFile.close();
-    return;
-  }
-
-  // Index entries (one RawSfoData per SFO key).
-  for (const sfo::SfoData &l_Entry : s_NewData) {
-    s_OutputFile.write(reinterpret_cast<const char *>(&l_Entry.key_offset), sizeof(l_Entry.key_offset));
-    s_OutputFile.write(reinterpret_cast<const char *>(&l_Entry.format), sizeof(l_Entry.format));
-    s_OutputFile.write(reinterpret_cast<const char *>(&l_Entry.length), sizeof(l_Entry.length));
-    s_OutputFile.write(reinterpret_cast<const char *>(&l_Entry.max_length), sizeof(l_Entry.max_length));
-    s_OutputFile.write(reinterpret_cast<const char *>(&l_Entry.data_offset), sizeof(l_Entry.data_offset));
-  }
-  if (!s_OutputFile) {
-    LOG(ERROR) << "I/O error writing index entries";
-    s_OutputFile.close();
-    return;
-  }
-
-  // Key table: write each NUL-terminated key string, then pad to 4-byte
-  // alignment. We keep track of how many key bytes we've written so we can pad
-  // the remainder (s_TotalKeyOffset includes the padding).
-  size_t s_KeyBytesWritten{0};
-  std::string p_PadBuffer;
-  for (const sfo::SfoData &l_Entry : s_NewData) {
-    if (!l_Entry.key_name.empty()) {
-      s_OutputFile.write(l_Entry.key_name.data(), l_Entry.key_name.size());
-    }
-    char s_Zero{'\0'};
-    s_OutputFile.write(&s_Zero, 1);
-    s_KeyBytesWritten += l_Entry.key_name.size() + 1;
-  }
-  if (s_KeyBytesWritten < s_TotalKeyOffset) {
-    size_t s_Pad{static_cast<size_t>(s_TotalKeyOffset) - s_KeyBytesWritten};
-    p_PadBuffer.assign(s_Pad, '\0');
-    s_OutputFile.write(p_PadBuffer.data(), p_PadBuffer.size());
-  }
-  if (!s_OutputFile) {
-    LOG(ERROR) << "I/O error writing key table";
-    s_OutputFile.close();
-    return;
-  }
-
-  // Data table: for each entry write its data bytes then pad to max_length.
-  for (const sfo::SfoData &l_Entry : s_NewData) {
-    if (!l_Entry.data.empty()) {
-      s_OutputFile.write(reinterpret_cast<const char *>(l_Entry.data.data()), l_Entry.length);
-    }
-    size_t s_Padding{static_cast<size_t>(l_Entry.max_length) - static_cast<size_t>(l_Entry.length)};
-    if (s_Padding) {
-      p_PadBuffer.assign(s_Padding, '\0');
-      s_OutputFile.write(p_PadBuffer.data(), p_PadBuffer.size());
-    }
-  }
-  if (!s_OutputFile) {
-    LOG(ERROR) << "I/O error writing data table";
-    s_OutputFile.close();
-    return;
-  }
-
-  s_OutputFile.close();
+  return true;
 }
 
 } // namespace sfo
