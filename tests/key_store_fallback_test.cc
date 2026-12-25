@@ -19,23 +19,26 @@
 // C
 
 // C++
-#include <vector> // std::vector
+#include <charconv>  // __cpp_lib_to_chars
+#include <cstdint>   // uint8_t
+#include <stdexcept> // std::invalid_argument
+#include <vector>    // std::vector
 
 // Other libraries
-#include <gtest/gtest.h> // testing::Test, EXPECT_*
+#include <gtest/gtest.h> // ASSERT_EQ, EXPECT_EQ, EXPECT_THROW, TEST
 
 // This Project's
 
 // Banned
-#include "../external/banned/banned.h"
+#include "banned.h"
 
 using namespace key_store;
 
 TEST(KeyStoreUtilsFallback, HexStringToBytesValid) {
-  std::vector<uint8_t> v{key_store_utils::HexStringToBytes("0a1B")};
-  ASSERT_EQ(v.size(), 2);
-  EXPECT_EQ(v[0], 0x0a);
-  EXPECT_EQ(v[1], 0x1b);
+  std::vector<uint8_t> s_V{key_store_utils::HexStringToBytes("0a1B")};
+  ASSERT_EQ(s_V.size(), 2);
+  EXPECT_EQ(s_V[0], 0x0a);
+  EXPECT_EQ(s_V[1], 0x1b);
 }
 
 TEST(KeyStoreUtilsFallback, HexStringToBytesInvalid) {

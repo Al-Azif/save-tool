@@ -28,19 +28,20 @@
 #define SAVE_DATA_CONTROLLER_H_
 
 #include <atomic>        // std::atomic
-#include <chrono>        // std::chrono::steady_clock, std::chrono::steady_clock::time_point
+#include <chrono>        // std::chrono::steady_clock::now, std::chrono::steady_clock::time_point
 #include <cstddef>       // size_t
 #include <functional>    // std::function
-#include <memory>        // std::make_shared, std::shared_ptr
+#include <memory>        // std::shared_ptr
 #include <mutex>         // std::mutex
-#include <optional>      // std::optional
 #include <string>        // std::string
+#include <thread>        // std::thread
 #include <unordered_map> // std::unordered_map
 #include <vector>        // std::vector
 
-#include <drogon/HttpController.h> // drogon::HttpController
+#include <drogon/HttpController.h> // ADD_METHOD_TO, drogon::HttpController, METHOD_LIST_BEGIN, METHOD_LIST_END
 #include <drogon/HttpRequest.h>    // drogon::HttpRequestPtr
 #include <drogon/HttpResponse.h>   // drogon::HttpResponsePtr
+#include <drogon/HttpTypes.h>      // drogon::Get, drogon::Post
 #include <jsoncpp/json/json.h>     // Json::Value
 
 namespace api {

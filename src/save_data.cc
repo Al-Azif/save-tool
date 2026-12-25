@@ -1,6 +1,3 @@
-// This is an open source non-commercial project. Dear PVS-Studio, please check it.
-// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
-
 /*
  * File: save_data.cc
  *
@@ -37,11 +34,12 @@
 
 // C++
 #include <algorithm> // std::copy
-#include <cstdint>   // int64_t, uint32_t, uint64_t
+#include <cstddef>   // size_t
+#include <cstdint>   // int64_t, uint32_t, uint64_t, uint8_t
 #include <cstring>   // std::memcmp, std::memmove, std::memset
+#include <exception> // std::exception
 #include <fstream>   // std::ofstream
 #include <ios>       // std::ios::binary, std::ios::out, std::ios::trunc
-#include <stdexcept> // std::exception
 #include <string>    // std::string
 #include <utility>   // std::move
 #include <vector>    // std::vector
@@ -51,11 +49,11 @@
 #include <openssl/rand.h> // RAND_bytes
 
 // This Project's
-#include "common.h"        // Hex, HexDump, UNUSED
-#include "crypto.h"        // AesDecryptCbcCts, AesEncryptCbc, AesEncryptCbcCts, Cmac, HmacSha256
+#include "common.h"        // Hex, HexDump
+#include "crypto.h"        // AesDecryptCbcCts, AesEncryptCbcCts, Cmac, HmacSha256
 #include "key_store.h"     // key_store::GetKeyData
 #include "mapped_buffer.h" // MappedBuffer
-#include "pfs.h"           // pfs::ilog2_64, pfs::pfs_context, pfs::pfs_header, pfs::PfsParseSuperRootDirectory, pfs::PfsPackAll, pfs::PfsUnpackAll
+#include "pfs.h"           // KEYMGR_OPEN_PSID_SIZE, pfs::pfs_format, pfs::pfs_header, pfs::PfsInitializeContext, pfs::PfsMakeContext, pfs::PfsPackAll, pfs::PfsParseSuperRootDirectory, pfs::PfsSignAllBlocks, pfs::PfsUnpackAll, pfs::PfsWriteBlocks, pfs::sd_info_data, PFS_HASH_SIZE, PFS_MODE_ENCRYPTED_FLAG, PFS_MODE_FORMAT_MASK, PFS_MODE_SIGNED_FLAG
 #include "sealed_key.h"    // sealed_key::Encrypt
 
 // Banned
@@ -69,9 +67,6 @@
 
 // @brief Expected length (bytes) of the encrypted portion of a sealed key.
 #define SEALED_KEY_ENCRYPTED_KEY_SIZE 0x20
-
-// @brief Convenience macro - element count for a C-style array.
-#define COUNT_OF(x) (sizeof(x) / sizeof(x[0]))
 
 namespace save_data {
 
@@ -611,96 +606,15 @@ bool Decrypt(MappedBuffer &&p_Input, const std::vector<unsigned char> &p_SealedK
 
   // --- PFS context initialisation -------------------------------------------
 
-  bool s_IsEncrypted{(s_Header->mode & PFS_MODE_ENCRYPTED_FLAG) != 0};
-  bool s_IsSigned{(s_Header->mode & PFS_MODE_SIGNED_FLAG) != 0};
+  auto s_Ctx = pfs::PfsMakeContext(p_Input);
 
-  // Validate that the basic block size is a supported power of two.
-  {
-    size_t s_TestBlockSize{PFS_MIN_BLOCK_SIZE};
-    bool s_Found{false};
-    while (s_TestBlockSize <= PFS_MAX_BLOCK_SIZE) {
-      if (s_TestBlockSize == s_Header->basic_block_size) {
-        s_Found = true;
-        break;
-      }
-      s_TestBlockSize *= 2;
-    }
-    if (!s_Found) {
-      LOG(ERROR) << "Unsupported basic block size: " << Hex(s_Header->basic_block_size);
-      return false;
-    }
-  }
-
-  // Build the PFS context with all derived keys and size parameters.
-  pfs::pfs_context s_Ctx{p_Input, s_Header, 0, 0, 0, 0, 0, 0, pfs::PFS_FORMAT_32, false, false, 0, 0, 0, 0, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, 0};
-
-  s_Ctx.basic_block_size = s_Header->basic_block_size;
-  s_Ctx.basic_block_mask = ~(s_Ctx.basic_block_size - 1);
-  s_Ctx.basic_block_qmask = ~s_Ctx.basic_block_mask;
-  s_Ctx.basic_block_size_shift = pfs::ilog2_64(s_Ctx.basic_block_size);
-
-  s_Ctx.encdec_sector_size = PFS_ENCDEC_SECTOR_SIZE;
-  s_Ctx.encdec_sector_size_shift = PFS_ENCDEC_SECTOR_SIZE_SHIFT;
-
-  s_Ctx.is_encrypted = s_IsEncrypted;
-  s_Ctx.is_signed = s_IsSigned;
   s_Ctx.enc_tweak_key = s_EncTweakKey;
   s_Ctx.enc_data_key = s_EncDataKey;
   s_Ctx.sig_hmac_key = s_SigHmacKey;
-
-  // Pre-build the concatenated XTS key and sector scratch buffer.
-  s_Ctx.xts_key.reserve(s_Ctx.enc_data_key.size() + s_Ctx.enc_tweak_key.size());
-  s_Ctx.xts_key.insert(s_Ctx.xts_key.end(), s_Ctx.enc_data_key.begin(), s_Ctx.enc_data_key.end());
-  s_Ctx.xts_key.insert(s_Ctx.xts_key.end(), s_Ctx.enc_tweak_key.begin(), s_Ctx.enc_tweak_key.end());
-  s_Ctx.sector_scratch.resize(PFS_ENCDEC_SECTOR_SIZE);
-
-  // Pre-allocate PFS scratch buffers to avoid per-call heap allocations.
-  s_Ctx.dinode_scratch.resize(s_Ctx.basic_block_size);
-  s_Ctx.indirect_scratch_0.resize(s_Ctx.basic_block_size);
-  s_Ctx.indirect_scratch_1.resize(s_Ctx.basic_block_size);
-  s_Ctx.file_read_scratch.resize(s_Ctx.basic_block_size * 2);
-
-  // Determine PFS format variant and set struct sizes accordingly.
-  s_Ctx.format = static_cast<pfs::pfs_format>(s_Header->mode & PFS_MODE_FORMAT_MASK);
-
-  switch (s_Ctx.format) {
-  case pfs::PFS_FORMAT_32:
-    LOG(INFO) << "PFS Format: PFS_FORMAT_32";
-    s_Ctx.dinode_struct_size = PFS_DINODE_TOP_STRUCT_SIZE + PFS_DINODE32_STRUCT_SIZE;
-    s_Ctx.block_info_struct_size = sizeof(pfs::pfs_block32);
-    break;
-  case pfs::PFS_FORMAT_32_SIGNED:
-    LOG(INFO) << "PFS Format: PFS_FORMAT_32_SIGNED";
-    s_Ctx.dinode_struct_size = PFS_DINODE_TOP_STRUCT_SIZE + PFS_SDINODE32_STRUCT_SIZE;
-    s_Ctx.block_info_struct_size = sizeof(pfs::pfs_sblock32);
-    break;
-  case pfs::PFS_FORMAT_64:
-    LOG(INFO) << "PFS Format: PFS_FORMAT_64";
-    s_Ctx.dinode_struct_size = PFS_DINODE_TOP_STRUCT_SIZE + PFS_DINODE64_STRUCT_SIZE;
-    s_Ctx.block_info_struct_size = sizeof(pfs::pfs_block64);
-    break;
-  case pfs::PFS_FORMAT_64_SIGNED:
-    LOG(INFO) << "PFS Format: PFS_FORMAT_64_SIGNED";
-    s_Ctx.dinode_struct_size = PFS_DINODE_TOP_STRUCT_SIZE + PFS_SDINODE64_STRUCT_SIZE;
-    s_Ctx.block_info_struct_size = sizeof(pfs::pfs_sblock64);
-    break;
-  default:
-    LOG(ERROR) << "PFS Format: Unsupported (" << (s_Header->mode & PFS_MODE_FORMAT_MASK) << ")";
+  if (!pfs::PfsInitializeContext(s_Ctx)) {
+    LOG(ERROR) << "Invalid PFS geometry";
     return false;
   }
-
-  // Compute derived block/inode counts from the struct sizes.
-  s_Ctx.indirect_ptrs_per_block = s_Ctx.basic_block_size / s_Ctx.block_info_struct_size;
-  s_Ctx.inodes_per_block = s_Ctx.basic_block_size / s_Ctx.dinode_struct_size;
-
-  int64_t s_IndirectPtrCount{static_cast<int64_t>(s_Ctx.indirect_ptrs_per_block)};
-  for (size_t i{0}; i < COUNT_OF(s_Ctx.indirect_ptrs_per_block_for_level); ++i) {
-    s_Ctx.indirect_ptrs_per_block_for_level[i] = s_IndirectPtrCount;
-    s_IndirectPtrCount *= s_Ctx.indirect_ptrs_per_block;
-  }
-
-  s_Ctx.super_root_dir_ino = static_cast<uint32_t>(s_Header->super_root_dir_ino);
-  s_Ctx.user_root_dir_ino = 0;
 
   LOG(INFO) << "PFS block size: " << Hex(s_Ctx.basic_block_size);
   LOG(INFO) << "PFS encrypted: " << (s_Ctx.is_encrypted ? "yes" : "no");
@@ -757,74 +671,17 @@ bool Encrypt(encrypt_context &p_EncCtx, const std::string &p_InputDir, const std
   pfs::pfs_header *s_Header{reinterpret_cast<pfs::pfs_header *>(p_EncCtx.image_data.data())};
 
   // --- PFS context initialisation (mirrors Decrypt's setup) -----------------
-  pfs::pfs_context s_Ctx{p_EncCtx.image_data, s_Header, 0, 0, 0, 0, 0, 0, pfs::PFS_FORMAT_32, false, false, 0, 0, 0, 0, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, 0};
+  auto s_Ctx = pfs::PfsMakeContext(p_EncCtx.image_data);
 
-  s_Ctx.basic_block_size = p_EncCtx.basic_block_size;
-  s_Ctx.basic_block_mask = ~(s_Ctx.basic_block_size - 1);
-  s_Ctx.basic_block_qmask = ~s_Ctx.basic_block_mask;
-  s_Ctx.basic_block_size_shift = pfs::ilog2_64(s_Ctx.basic_block_size);
-
-  s_Ctx.encdec_sector_size = PFS_ENCDEC_SECTOR_SIZE;
-  s_Ctx.encdec_sector_size_shift = PFS_ENCDEC_SECTOR_SIZE_SHIFT;
-
-  // Determine whether the image is CURRENTLY encrypted by inspecting the
-  // header mode, not the desired output state in p_EncCtx. For the old repack
-  // flow the image is already encrypted (flag set); for from-scratch images
-  // produced by PfsCreateImage the data is plaintext (flag clear).
-  bool s_ImageIsPlaintext{(s_Header->mode & PFS_MODE_ENCRYPTED_FLAG) == 0};
-  s_Ctx.is_encrypted = !s_ImageIsPlaintext;
-  s_Ctx.is_signed = p_EncCtx.is_signed;
   s_Ctx.enc_tweak_key = p_EncCtx.enc_tweak_key;
   s_Ctx.enc_data_key = p_EncCtx.enc_data_key;
   s_Ctx.sig_hmac_key = p_EncCtx.sig_hmac_key;
-
-  // Pre-build the concatenated XTS key and sector scratch buffer.
-  s_Ctx.xts_key.reserve(s_Ctx.enc_data_key.size() + s_Ctx.enc_tweak_key.size());
-  s_Ctx.xts_key.insert(s_Ctx.xts_key.end(), s_Ctx.enc_data_key.begin(), s_Ctx.enc_data_key.end());
-  s_Ctx.xts_key.insert(s_Ctx.xts_key.end(), s_Ctx.enc_tweak_key.begin(), s_Ctx.enc_tweak_key.end());
-  s_Ctx.sector_scratch.resize(PFS_ENCDEC_SECTOR_SIZE);
-
-  // Pre-allocate PFS scratch buffers to avoid per-call heap allocations.
-  s_Ctx.dinode_scratch.resize(s_Ctx.basic_block_size);
-  s_Ctx.indirect_scratch_0.resize(s_Ctx.basic_block_size);
-  s_Ctx.indirect_scratch_1.resize(s_Ctx.basic_block_size);
-  s_Ctx.file_read_scratch.resize(s_Ctx.basic_block_size * 2);
-
-  s_Ctx.format = p_EncCtx.format;
-
-  switch (s_Ctx.format) {
-  case pfs::PFS_FORMAT_32:
-    s_Ctx.dinode_struct_size = PFS_DINODE_TOP_STRUCT_SIZE + PFS_DINODE32_STRUCT_SIZE;
-    s_Ctx.block_info_struct_size = sizeof(pfs::pfs_block32);
-    break;
-  case pfs::PFS_FORMAT_32_SIGNED:
-    s_Ctx.dinode_struct_size = PFS_DINODE_TOP_STRUCT_SIZE + PFS_SDINODE32_STRUCT_SIZE;
-    s_Ctx.block_info_struct_size = sizeof(pfs::pfs_sblock32);
-    break;
-  case pfs::PFS_FORMAT_64:
-    s_Ctx.dinode_struct_size = PFS_DINODE_TOP_STRUCT_SIZE + PFS_DINODE64_STRUCT_SIZE;
-    s_Ctx.block_info_struct_size = sizeof(pfs::pfs_block64);
-    break;
-  case pfs::PFS_FORMAT_64_SIGNED:
-    s_Ctx.dinode_struct_size = PFS_DINODE_TOP_STRUCT_SIZE + PFS_SDINODE64_STRUCT_SIZE;
-    s_Ctx.block_info_struct_size = sizeof(pfs::pfs_sblock64);
-    break;
-  default:
-    LOG(ERROR) << "PFS Format: Unsupported (" << static_cast<int>(s_Ctx.format) << ")";
+  if (!pfs::PfsInitializeContext(s_Ctx) || s_Ctx.basic_block_size != p_EncCtx.basic_block_size || s_Ctx.format != p_EncCtx.format) {
+    LOG(ERROR) << "Invalid or mismatched PFS geometry";
     return false;
   }
-
-  s_Ctx.indirect_ptrs_per_block = s_Ctx.basic_block_size / s_Ctx.block_info_struct_size;
-  s_Ctx.inodes_per_block = s_Ctx.basic_block_size / s_Ctx.dinode_struct_size;
-
-  int64_t s_IndirectPtrCount{static_cast<int64_t>(s_Ctx.indirect_ptrs_per_block)};
-  for (size_t i{0}; i < COUNT_OF(s_Ctx.indirect_ptrs_per_block_for_level); ++i) {
-    s_Ctx.indirect_ptrs_per_block_for_level[i] = s_IndirectPtrCount;
-    s_IndirectPtrCount *= s_Ctx.indirect_ptrs_per_block;
-  }
-
-  s_Ctx.super_root_dir_ino = static_cast<uint32_t>(s_Header->super_root_dir_ino);
-  s_Ctx.user_root_dir_ino = 0;
+  const bool s_ImageIsPlaintext{!s_Ctx.is_encrypted};
+  s_Ctx.is_signed = p_EncCtx.is_signed;
 
   LOG(INFO) << "PFS block size: " << Hex(s_Ctx.basic_block_size);
   LOG(INFO) << "PFS encrypted: " << (s_Ctx.is_encrypted ? "yes" : "no");
@@ -845,25 +702,21 @@ bool Encrypt(encrypt_context &p_EncCtx, const std::string &p_InputDir, const std
     s_Ctx.is_encrypted = true;
     uint64_t s_TotalBlocks{p_EncCtx.image_data.size() >> s_Ctx.basic_block_size_shift};
 
-    // Determine how many blocks to bulk-encrypt. When the caller provides a
-    // used_block_count, only those blocks are covered here; PfsSignAllBlocks
-    // will later add signing overflow blocks using PfsWriteBlocks (which
-    // encrypts them individually). Padding blocks beyond the used range are
-    // left unencrypted (all zeros) to match the PS4 kernel's behaviour.
+    // A sequential image can contain a reserved plaintext header inside
+    // the allocated range. Leave it and trailing padding untouched.
     uint64_t s_EncryptEnd{s_TotalBlocks};
     if (p_EncCtx.used_block_count > 0 && p_EncCtx.used_block_count < s_TotalBlocks) {
       s_EncryptEnd = p_EncCtx.used_block_count;
       LOG(INFO) << "Encrypting blocks 1-" << (s_EncryptEnd - 1) << " (" << (s_TotalBlocks - s_EncryptEnd) << " padding blocks left unencrypted)";
     }
 
-    std::vector<unsigned char> s_PlainBlock(s_Ctx.basic_block_size);
     for (uint64_t b{1}; b < s_EncryptEnd; ++b) {
       if (b == p_EncCtx.backup_block) {
         continue;
       }
       const unsigned char *s_Src{p_EncCtx.image_data.data() + (b << s_Ctx.basic_block_size_shift)};
-      std::memmove(s_PlainBlock.data(), s_Src, s_Ctx.basic_block_size);
-      if (!pfs::PfsWriteBlocks(s_Ctx, b, s_PlainBlock.data(), 1)) {
+      // PfsWriteBlocks encrypts each sector into separate scratch storage.
+      if (!pfs::PfsWriteBlocks(s_Ctx, b, s_Src, 1)) {
         LOG(ERROR) << "Failed to encrypt block " << b;
         return false;
       }

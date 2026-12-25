@@ -3,13 +3,11 @@
 ## Bugs/Improvements
 
 - Disable stuff if we don't have enough keys to do it
-- `BuffersOverlap` function to common
 - Tooltip display tweaks
 - Better/consistent struct naming, and static asserts for structs (look at sealed_key for example)
 - Better magic constants?
 - Match order in header and source file
 - Better memory management (Specifically for encrypt option)
-  - PFS functions are a clusterfuck (It works but it's probably bug filled)
 
 ## Input validation & security
 

@@ -28,12 +28,13 @@
 #ifndef SAVE_DATA_H_
 #define SAVE_DATA_H_
 
-#include <cstdint> // int64_t, uint8_t, uint32_t, uint64_t
+#include <cstddef> // size_t
+#include <cstdint> // int64_t, uint32_t, uint64_t, uint8_t
 #include <string>  // std::string
 #include <vector>  // std::vector
 
 #include "mapped_buffer.h" // MappedBuffer
-#include "pfs.h"           // PFS_HASH_SIZE, pfs::pfs_format, pfs::pfs_header
+#include "pfs.h"           // pfs::pfs_format, PFS_HASH_SIZE
 
 // ============================================================================
 // Binary layout constants
@@ -133,9 +134,9 @@ typedef struct encrypt_context {
   std::vector<unsigned char> open_psid;     /**< Open PSID to write into the PFS header (empty = keep original). */
   int64_t copy_ctr;                         /**< Copy-counter override (-1 = keep original, >= 0 = use this value). */
   uint32_t sealed_key_version;              /**< Sealed-key version override (0 = keep the version from the original). */
-  uint64_t used_block_count{0};             /**< Number of blocks with actual data (pre-signing, pre-padding).
-                                                 When non-zero, only blocks 1..used_block_count-1 are bulk-encrypted;
-                                                 signing may add more blocks afterwards. 0 = encrypt all blocks. */
+  /** Exclusive upper bound for bulk encryption starting at block 1, before padding.
+   * Zero selects all blocks. Signing may add more blocks afterwards. */
+  uint64_t used_block_count{0};
   uint64_t backup_block{0};                 /**< Reserved block for a finalized header snapshot, or zero. */
   bool skip_pack;                           /**< When true, skip PfsPackAll (data is already in the image). */
 } encrypt_context;

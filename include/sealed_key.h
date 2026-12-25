@@ -40,7 +40,7 @@ namespace sealed_key {
 // ============================================================================
 
 /*
- * @brief The 8-byte file magic identifying a sealed-key file (`"pfsSKKey"`).
+ * @brief The 8-byte file magic identifying a sealed-key file (`pfsSKKey`).
  */
 constexpr char c_SealedKeyMagic_[0x8]{'p', 'f', 's', 'S', 'K', 'K', 'e', 'y'}; // Flawfinder: ignore - Fixed magic string used for file header identification
 

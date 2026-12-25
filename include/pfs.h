@@ -31,8 +31,8 @@
 #ifndef PFS_H_
 #define PFS_H_
 
-#include <cstddef>    // size_t
-#include <cstdint>    // int64_t, uint8_t, uint16_t, uint32_t, uint64_t
+#include <cstddef>    // offsetof, size_t
+#include <cstdint>    // int64_t, uint16_t, uint32_t, uint64_t, uint8_t
 #include <functional> // std::function
 #include <map>        // std::map
 #include <string>     // std::string
@@ -99,7 +99,7 @@
  * @brief Inode flags applied to system metadata entries by the PS4 kernel.
  *
  * System inodes (super-root, user-root, blk_bitmap, ino_bitmap,
- * block_addr_table, and the blk_bitmap duplicate at ino 3) all carry this
+ * block_addr_table, and badblk_bitmap at ino 3) all carry this
  * value. The individual bit meanings are not fully documented; the constant is
  * reproduced here solely for layout compatibility.
  */
@@ -367,7 +367,7 @@ typedef struct {
  *
  * PFSC is a simple block-compression layer on top of PFS. Each file that has
  * the `PFS_FILE_COMPRESSED` flag set begins with this header, followed by a
- * table of per-block offsets and then raw-DEFLATE-compressed blocks.
+ * table of per-block offsets and then zlib-compressed blocks.
  */
 typedef struct {
   uint32_t magic;              /**< 0x00: Must be PFSC_MAGIC. */
@@ -450,6 +450,14 @@ typedef struct {
   uint8_t bottom_signature[PFS_HASH_SIZE]; /**< 0x580: HMAC-SHA-256(HDR_SIG_KEY, header[0:0x580]). */
 } pfs_header;
 
+static_assert(sizeof(pfs_header) == 0x5A0);
+static_assert(offsetof(pfs_header, super_root_dinode) == 0x50);
+static_assert(offsetof(pfs_header, crypt_seed) == 0x370);
+static_assert(offsetof(pfs_header, bottom_signature) == 0x580);
+static_assert(offsetof(pfs_dir_entry, name) == 0x10);
+static_assert(sizeof(pfs_sblock32) == 36 && sizeof(pfs_sblock64) == 40);
+static_assert(sizeof(pfs_dinode) == 0x310);
+
 // ============================================================================
 // Enumerations
 // ============================================================================
@@ -510,8 +518,8 @@ struct pfs_context {
   /** @name Block-size helpers (precomputed from `header->basic_block_size`). */
   /** @{ */
   size_t basic_block_size;    /**< Basic block size in bytes (copy of header field). */
-  size_t basic_block_mask;    /**< `basic_block_size - 1` (for offset-within-block via AND). */
-  size_t basic_block_qmask;   /**< Complement mask (`~basic_block_mask`). */
+  size_t basic_block_mask;    /**< Mask for the block-aligned byte offset. */
+  size_t basic_block_qmask;   /**< Mask for the byte offset inside a block. */
   int basic_block_size_shift; /**< `log2(basic_block_size)` (for fast multiply / divide via shift). */
   /** @} */
 
@@ -564,7 +572,7 @@ struct pfs_context {
   std::vector<unsigned char> dinode_scratch;     /**< Reusable buffer for PfsGetDinode (basic_block_size bytes). */
   std::vector<unsigned char> indirect_scratch_0; /**< Reusable buffer for indirect block reads (basic_block_size bytes). */
   std::vector<unsigned char> indirect_scratch_1; /**< Reusable buffer for level-1 indirect block reads (basic_block_size bytes). */
-  std::vector<unsigned char> file_read_scratch;  /**< Reusable buffer for PfsFileReadRaw (basic_block_size * 2 bytes). */
+  std::vector<unsigned char> file_read_scratch;  /**< Reusable buffer for PfsFileReadRaw (basic_block_size bytes). */
   /** @} */
 
   /** @name Root directory inode numbers. */
@@ -572,6 +580,7 @@ struct pfs_context {
   uint32_t super_root_dir_ino; /**< Inode number of the super-root directory (from the header). */
   uint32_t user_root_dir_ino;  /**< Inode number of the user-visible root directory (discovered at parse time). */
   /** @} */
+  std::vector<uint32_t> directory_stack{}; /**< Active inode path during recursive traversal. */
 };
 
 // ============================================================================
@@ -610,6 +619,13 @@ unsigned int ilog2_64(uint64_t n);
 // ============================================================================
 // Block I/O
 // ============================================================================
+
+/** Borrow an image. The buffer must outlive the context and keep its address. */
+pfs_context PfsMakeContext(MappedBuffer &image);
+
+/** Configure geometry and scratch storage after assigning the header and keys.
+ * The image must contain whole blocks. Re-run after replacing the keys. */
+bool PfsInitializeContext(pfs_context &p_Ctx);
 
 /*
  * @brief Reads @p p_BlockCount basic blocks starting at @p p_BlockNo.

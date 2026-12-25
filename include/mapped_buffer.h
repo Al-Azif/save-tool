@@ -27,17 +27,15 @@
 #ifndef MAPPED_BUFFER_H_
 #define MAPPED_BUFFER_H_
 
-#include <cstddef>    // size_t
-#include <cstdint>    // uint8_t
-#include <cstring>    // std::memset
-#include <string>     // std::string
-#include <utility>    // std::exchange, std::move, std::swap
-#include <vector>     // std::vector
-
-#include <fcntl.h>    // open, O_RDONLY
-#include <sys/mman.h> // mmap, munmap, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE
-#include <sys/stat.h> // fstat, struct stat
+#include <fcntl.h>    // O_RDONLY, open
+#include <sys/mman.h> // MAP_FAILED, MAP_PRIVATE, mmap, munmap, PROT_READ, PROT_WRITE
+#include <sys/stat.h> // fstat, stat
 #include <unistd.h>   // close
+
+#include <cstddef> // size_t
+#include <string>  // std::string
+#include <utility> // std::exchange, std::move
+#include <vector>  // std::vector
 
 /*
  * @brief Uniform buffer that may be backed by either an mmap'd file or a

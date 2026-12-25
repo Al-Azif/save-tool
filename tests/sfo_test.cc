@@ -15,20 +15,25 @@
 // C
 
 // C++
-#include <cstring>      // std::memcmp, std::memcpy
+#include <algorithm>    // std::find
+#include <cstddef>      // size_t
+#include <cstdint>      // uint32_t, uint64_t
+#include <cstring>      // std::memmove
 #include <filesystem>   // std::filesystem::exists, std::filesystem::file_size, std::filesystem::path, std::filesystem::remove_all, std::filesystem::temp_directory_path
 #include <fstream>      // std::ifstream
+#include <ios>          // std::ios::binary
+#include <string>       // std::string
 #include <system_error> // std::error_code
 #include <vector>       // std::vector
 
 // Other libraries
-#include <gtest/gtest.h> // testing::Test, EXPECT_*
+#include <gtest/gtest.h> // ASSERT_EQ, ASSERT_GE, ASSERT_TRUE, EXPECT_EQ, EXPECT_FALSE, EXPECT_GT, EXPECT_NE, EXPECT_TRUE, GTEST_SKIP, TEST
 
 // This Project's
 #include "common.h" // HexDump
 
 // Banned
-// #include "../external/banned/banned.h"
+#include "../external/banned/banned.h"
 
 // ============================================================================
 // Test helpers
@@ -133,7 +138,7 @@ TEST(Sfo, ReadParamFileAndBlocks) {
       seenBlocks = true;
       ASSERT_GE(entry.data.size(), sizeof(uint64_t));
       uint64_t blocks{0};
-      std::memcpy(&blocks, entry.data.data(), sizeof(blocks));
+      std::memmove(&blocks, entry.data.data(), sizeof(blocks));
       EXPECT_GT(blocks, 0u);
     }
 
@@ -141,7 +146,7 @@ TEST(Sfo, ReadParamFileAndBlocks) {
     if (entry.format == 0x0404) {
       ASSERT_GE(entry.data.size(), sizeof(uint32_t));
       uint32_t iv{0};
-      std::memcpy(&iv, entry.data.data(), sizeof(iv));
+      std::memmove(&iv, entry.data.data(), sizeof(iv));
       // Conversion works; spec says integer formats should occupy the full
       // reserved bytes and be stored little-endian.
       (void)iv;
@@ -182,7 +187,7 @@ TEST(Sfo, RejectBadMaxLength) {
   constexpr size_t kMaxLenOffset{kEntryOffset + 2 + 2 + 4}; // Skip key_offset,format,length
 
   uint32_t bad_max{1};
-  std::memcpy(buf.data() + kMaxLenOffset, &bad_max, sizeof(bad_max));
+  std::memmove(buf.data() + kMaxLenOffset, &bad_max, sizeof(bad_max));
 
   std::vector<sfo::SfoData> out;
   // IsSfo should also return false on bad entry

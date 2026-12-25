@@ -32,13 +32,14 @@
 // C++
 #include <algorithm>     // std::all_of, std::any_of, std::copy, std::copy_if, std::copy_n, std::find_if, std::sort, std::transform
 #include <cctype>        // std::isspace
-#include <cstdint>       // uint16_t, uint32_t, uint64_t
+#include <cstddef>       // size_t
+#include <cstdint>       // UINT16_MAX, uint16_t, UINT32_MAX, uint32_t, uint64_t
 #include <cstring>       // std::memchr
 #include <filesystem>    // std::filesystem::exists, std::filesystem::is_regular_file, std::filesystem::path
-#include <fstream>       // std::ifstream, std::ofstream
+#include <fstream>       // std::ofstream
 #include <ios>           // std::ios::binary, std::ios::out, std::ios::trunc
 #include <iterator>      // std::back_inserter
-#include <string>        // std::string
+#include <string>        // std::string, std::string::npos
 #include <unordered_set> // std::unordered_set
 #include <utility>       // std::move
 #include <vector>        // std::vector
@@ -218,7 +219,7 @@ bool Read(const unsigned char *p_Input, size_t p_InputLen, std::vector<SfoData> 
       return false;
     }
     const unsigned char *s_StrStart{s_Base + s_KeyPos};
-    const unsigned char *s_StrEnd{reinterpret_cast<const unsigned char *>(memchr(s_StrStart, '\0', p_InputLen - s_KeyPos))};
+    const unsigned char *s_StrEnd{reinterpret_cast<const unsigned char *>(std::memchr(s_StrStart, '\0', p_InputLen - s_KeyPos))};
     if (!s_StrEnd) {
       LOG(ERROR) << "Key name not terminated";
       return false;

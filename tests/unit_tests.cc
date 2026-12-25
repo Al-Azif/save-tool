@@ -9,13 +9,16 @@
  *     OpenSSL atexit crash avoidance.
  */
 
+// Self
+
 // C
+#include <unistd.h> // _exit
 
 // C++
 
 // Other libraries
-#include <glog/logging.h> // google::InitGoogleLogging, LOG
-#include <gtest/gtest.h>  // testing::InitGoogleTest, RUN_ALL_TESTS
+#include <glog/logging.h> // google::InitGoogleLogging
+#include <gtest/gtest.h>  // RUN_ALL_TESTS, testing::InitGoogleTest
 
 // This Project's
 

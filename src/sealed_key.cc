@@ -29,12 +29,11 @@
 // C
 
 // C++
-#include <algorithm> // std::copy_n
 #include <cstddef>   // size_t
 #include <cstdint>   // uint32_t
 #include <cstring>   // std::memcmp, std::memmove, std::memset
+#include <exception> // std::exception
 #include <iterator>  // std::begin, std::end
-#include <stdexcept> // std::exception
 #include <vector>    // std::vector
 
 // Other libraries
@@ -42,12 +41,12 @@
 #include <openssl/sha.h>  // SHA256_DIGEST_LENGTH
 
 // This Project's
-#include "common.h"    // CheckMagic, HexDump
+#include "common.h"    // BuffersOverlap, CheckMagic, HexDump
 #include "crypto.h"    // AesDecryptCbc, AesEncryptCbc, HmacSha256
 #include "key_store.h" // key_store::GetKeyData
 
 // Banned
-#include "../external/banned/banned.h"
+#include "banned.h"
 
 namespace sealed_key {
 
@@ -97,13 +96,13 @@ static bool DeserializeSealedKeyFile(const unsigned char *const p_Input, size_t 
 
   size_t s_Offset{0};
 
-  // Magic bytes (8 bytes including leading NUL).
+  // Magic bytes ("pfsSKKey").
   std::memmove(p_Output.magic.data(), p_Input, sizeof(p_Output.magic));
   s_Offset += sizeof(p_Output.magic);
 
   // Version - little-endian uint32. Decoded manually so the code is
   // correct on both LE and BE hosts.
-  p_Output.version = (uint32_t(p_Input[s_Offset + 0]) << 0) | (uint32_t(p_Input[s_Offset + 1]) << 8) | (uint32_t(p_Input[s_Offset + 2]) << 16) | (uint32_t(p_Input[s_Offset + 3]) << 24);
+  p_Output.version = (static_cast<uint32_t>(p_Input[s_Offset + 0]) << 0) | (static_cast<uint32_t>(p_Input[s_Offset + 1]) << 8) | (static_cast<uint32_t>(p_Input[s_Offset + 2]) << 16) | (static_cast<uint32_t>(p_Input[s_Offset + 3]) << 24);
   s_Offset += sizeof(p_Output.version);
 
   // Padding (4 bytes, expected to be zero).
@@ -136,6 +135,7 @@ static bool DeserializeSealedKeyFile(const unsigned char *const p_Input, size_t 
  */
 static std::vector<unsigned char> SerializeSealedKeyFileForHmac(const SealedKeyFile &p_Input) {
   std::vector<unsigned char> s_Output;
+  s_Output.reserve(0x40);
   s_Output.insert(s_Output.end(), std::begin(p_Input.magic), std::end(p_Input.magic));
 
   // Serialize uint32_t version as little-endian.
@@ -164,6 +164,7 @@ static std::vector<unsigned char> SerializeSealedKeyFileForHmac(const SealedKeyF
  */
 static std::vector<unsigned char> SerializeSealedKeyFile(const SealedKeyFile &p_Input) {
   std::vector<unsigned char> s_Output;
+  s_Output.reserve(0x60);
   s_Output.insert(s_Output.end(), std::begin(p_Input.magic), std::end(p_Input.magic));
 
   // Serialize uint32_t version as little-endian.
@@ -207,7 +208,7 @@ bool IsSealedKey(const unsigned char *const p_Input, size_t p_InputLen) {
     return false;
   }
 
-  if (!CheckMagic(p_Input, c_SealedKeyMagic_, sizeof(c_SealedKeyMagic_))) {
+  if (!CheckMagic(p_Input, c_SealedKeyMagic_, sizeof(c_SealedKeyMagic_), true)) {
     LOG(ERROR) << "Invalid magic";
     return false;
   }
@@ -231,7 +232,7 @@ bool IsSealedKey(const unsigned char *const p_Input, size_t p_InputLen) {
  *      stored digest. Reject the file if they differ (tampered or wrong key
  *      version).
  *   5. Retrieve KEY_ENC_KEY from the key store.
- *   6. AES-256-CBC-decrypt the 32-byte encrypted_key using the IV from the
+ *   6. AES-128-CBC-decrypt the 32-byte encrypted_key using the IV from the
  *      sealed-key header.
  *
  * @param[in]  p_Input    96-byte sealed-key data.
@@ -254,7 +255,7 @@ bool Decrypt(const unsigned char *const p_Input, size_t p_InputLen, std::vector<
   }
   // Overlap check: if the output vector's backing storage sits within the
   // input range, the in-place operation would corrupt source data.
-  if (p_Input != nullptr && !p_Output.empty() && p_Input <= p_Output.data() && p_Output.data() < p_Input + p_InputLen) {
+  if (BuffersOverlap(p_Input, p_InputLen, p_Output)) {
     LOG(ERROR) << "Input and output buffers overlap";
     return false;
   }
@@ -279,9 +280,9 @@ bool Decrypt(const unsigned char *const p_Input, size_t p_InputLen, std::vector<
   }
 
   VLOG(1) << "s_SealedKeyFile->version:\n" << HexDump(&s_SealedKeyFile.version, sizeof(s_SealedKeyFile.version));
-  VLOG(1) << "s_SealedKeyFile->iv:\n" << HexDump(&s_SealedKeyFile.iv, sizeof(s_SealedKeyFile.iv));
-  VLOG(1) << "s_SealedKeyFile->encrypted_key:\n" << HexDump(&s_SealedKeyFile.encrypted_key, sizeof(s_SealedKeyFile.encrypted_key));
-  VLOG(1) << "s_SealedKeyFile->hmac_digest:\n" << HexDump(&s_SealedKeyFile.hmac_digest, sizeof(s_SealedKeyFile.hmac_digest));
+  VLOG(1) << "s_SealedKeyFile->iv:\n" << HexDump(s_SealedKeyFile.iv.data(), sizeof(s_SealedKeyFile.iv));
+  VLOG(1) << "s_SealedKeyFile->encrypted_key:\n" << HexDump(s_SealedKeyFile.encrypted_key.data(), sizeof(s_SealedKeyFile.encrypted_key));
+  VLOG(1) << "s_SealedKeyFile->hmac_digest:\n" << HexDump(s_SealedKeyFile.hmac_digest.data(), sizeof(s_SealedKeyFile.hmac_digest));
 
   // --- Retrieve KEY_SIGN_KEY ------------------------------------------------
   std::vector<unsigned char> s_KeySignKey;
@@ -293,9 +294,7 @@ bool Decrypt(const unsigned char *const p_Input, size_t p_InputLen, std::vector<
   }
   VLOG(3) << "KEY_SIGN_KEY:\n" << HexDump(s_KeySignKey.data(), s_KeySignKey.size());
 
-  // Belt-and-suspenders: GetKeyData should throw on failure, but guard against
-  // a no-throw empty-return path if the API ever changes.
-  if (s_KeySignKey.empty()) {
+  if (s_KeySignKey.empty()) { // Should be caught by exception, this should technically never be reached
     LOG(ERROR) << "Retrieved KEY_SIGN_KEY is empty for version " << s_SealedKeyFile.version;
     return false;
   }
@@ -324,13 +323,12 @@ bool Decrypt(const unsigned char *const p_Input, size_t p_InputLen, std::vector<
   }
   VLOG(3) << "KEY_ENC_KEY:\n" << HexDump(s_KeyEncKey.data(), s_KeyEncKey.size());
 
-  // Same belt-and-suspenders guard as above.
-  if (s_KeyEncKey.empty()) {
+  if (s_KeyEncKey.empty()) { // Should be caught by exception, this should technically never be reached
     LOG(ERROR) << "Retrieved KEY_ENC_KEY is empty for version " << s_SealedKeyFile.version;
     return false;
   }
 
-  // --- AES-256-CBC decryption of the per-save key ---------------------------
+  // --- AES-128-CBC decryption of the per-save key ---------------------------
   if (AesDecryptCbc(s_KeyEncKey.data(), s_KeyEncKey.size(), s_SealedKeyFile.iv.data(), s_SealedKeyFile.encrypted_key.data(), sizeof(s_SealedKeyFile.encrypted_key), p_Output) != sizeof(s_SealedKeyFile.encrypted_key)) {
     LOG(ERROR) << "Error decrypting data";
     std::vector<unsigned char>().swap(p_Output);
@@ -349,7 +347,7 @@ bool Decrypt(const unsigned char *const p_Input, size_t p_InputLen, std::vector<
  *
  * The inverse of Decrypt(). Builds a SealedKeyFile struct from scratch:
  *   1. Writes the magic bytes and caller-supplied version.
- *   2. AES-256-CBC-encrypts @p p_Key using KEY_ENC_KEY and the supplied IV.
+ *   2. AES-128-CBC-encrypts @p p_Key using KEY_ENC_KEY and the supplied IV.
  *   3. Computes the HMAC-SHA-256 digest over all fields except the digest
  *      itself, then appends it.
  *   4. Serialises the struct to a 96-byte output buffer.
@@ -389,7 +387,7 @@ bool Encrypt(const unsigned char *const p_Key, size_t p_KeyLen, const unsigned c
   }
   VLOG(3) << "KEY_ENC_KEY:\n" << HexDump(s_KeyEncKey.data(), s_KeyEncKey.size());
 
-  if (s_KeyEncKey.empty()) {
+  if (s_KeyEncKey.empty()) { // Should be caught by exception, this should technically never be reached
     LOG(ERROR) << "Retrieved KEY_ENC_KEY is empty for version " << p_Version;
     return false;
   }
@@ -403,7 +401,7 @@ bool Encrypt(const unsigned char *const p_Key, size_t p_KeyLen, const unsigned c
   }
   VLOG(3) << "KEY_SIGN_KEY:\n" << HexDump(s_KeySignKey.data(), s_KeySignKey.size());
 
-  if (s_KeySignKey.empty()) {
+  if (s_KeySignKey.empty()) { // Should be caught by exception, this should technically never be reached
     LOG(ERROR) << "Retrieved KEY_SIGN_KEY is empty for version " << p_Version;
     return false;
   }
@@ -414,15 +412,16 @@ bool Encrypt(const unsigned char *const p_Key, size_t p_KeyLen, const unsigned c
 
   // Write magic bytes. Size compatibility between c_SealedKeyMagic_ and the
   // magic field is enforced by a static_assert in sealed_key.h.
-  std::copy_n(std::begin(c_SealedKeyMagic_), sizeof(s_SealedKeyFile.magic), s_SealedKeyFile.magic.data());
+  // cppcheck-suppress bufferAccessOutOfBounds - Fixed-size magic constant copied within its bounds, size equality enforced by static_assert in sealed_key.h, cppcheck false positive
+  std::memmove(s_SealedKeyFile.magic.data(), c_SealedKeyMagic_, sizeof(s_SealedKeyFile.magic));
   s_SealedKeyFile.version = p_Version;
 
   // Copy the caller-supplied IV. This assumes p_Iv points to at least 16
   // bytes; the caller is responsible for providing a sufficiently-sized
   // buffer.
-  std::copy_n(p_Iv, sizeof(s_SealedKeyFile.iv), s_SealedKeyFile.iv.data());
+  std::memmove(s_SealedKeyFile.iv.data(), p_Iv, sizeof(s_SealedKeyFile.iv));
 
-  // --- AES-256-CBC encrypt the plaintext key --------------------------------
+  // --- AES-128-CBC encrypt the plaintext key --------------------------------
   std::vector<unsigned char> s_EncryptedKey;
   if (AesEncryptCbc(s_KeyEncKey.data(), s_KeyEncKey.size(), p_Iv, p_Key, p_KeyLen, s_EncryptedKey) != p_KeyLen) {
     LOG(ERROR) << "Error encrypting key";
@@ -432,7 +431,7 @@ bool Encrypt(const unsigned char *const p_Key, size_t p_KeyLen, const unsigned c
     LOG(ERROR) << "Encrypted key size mismatch";
     return false;
   }
-  std::copy_n(s_EncryptedKey.begin(), sizeof(s_SealedKeyFile.encrypted_key), s_SealedKeyFile.encrypted_key.data());
+  std::memmove(s_SealedKeyFile.encrypted_key.data(), s_EncryptedKey.data(), sizeof(s_SealedKeyFile.encrypted_key));
 
   // --- Compute HMAC-SHA-256 over everything except the digest ---------------
   std::vector<unsigned char> s_HmacInput{SerializeSealedKeyFileForHmac(s_SealedKeyFile)};
@@ -445,7 +444,7 @@ bool Encrypt(const unsigned char *const p_Key, size_t p_KeyLen, const unsigned c
     LOG(ERROR) << "HMAC digest size mismatch";
     return false;
   }
-  std::copy_n(s_HmacDigest.begin(), sizeof(s_SealedKeyFile.hmac_digest), s_SealedKeyFile.hmac_digest.data());
+  std::memmove(s_SealedKeyFile.hmac_digest.data(), s_HmacDigest.data(), sizeof(s_SealedKeyFile.hmac_digest));
 
   // --- Serialise the complete struct to the output buffer -------------------
   p_Output = SerializeSealedKeyFile(s_SealedKeyFile);

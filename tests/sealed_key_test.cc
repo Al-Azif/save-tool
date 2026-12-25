@@ -15,18 +15,22 @@
 // C
 
 // C++
-#include <filesystem> // std::filesystem::exists, std::filesystem::path, std::filesystem::remove_all
+#include <algorithm>  // std::copy_n
+#include <cstddef>    // size_t
+#include <cstring>    // std::memcmp, std::memset
+#include <filesystem> // std::filesystem::path, std::filesystem::temp_directory_path
 #include <fstream>    // std::ofstream
+#include <string>     // std::string
 #include <vector>     // std::vector
 
 // Other libraries
-#include <gtest/gtest.h> // testing macros
+#include <gtest/gtest.h> // ASSERT_TRUE, EXPECT_EQ, EXPECT_FALSE, EXPECT_TRUE, TEST
 
 // This Project's
 #include "key_store.h" // key_store::LoadKeyStore
 
 // Banned
-#include "../external/banned/banned.h"
+#include "banned.h"
 
 using namespace sealed_key;
 
@@ -39,17 +43,17 @@ using namespace sealed_key;
  *        key_store::LoadKeyStore.
  *
  * This is called at the beginning of most tests to set up the global key store
- * singleton with the keys that Encrypt / Decrypt expect to find.
+ * singleton with the keys that Encrypt/Decrypt expect to find.
  *
- * @param[in] content Raw JSON string to write to the temp file.
+ * @param[in] p_Content Raw JSON string to write to the temp file.
  */
-static void prepareKeyStore(const std::string &content) {
+static void PrepareKeyStore(const std::string &p_Content) {
   // Reuse earlier helper by writing file
-  std::filesystem::path path{std::filesystem::temp_directory_path() / "sealed_keystore.json"};
-  std::ofstream ofs(path);
-  ofs << content;
-  ofs.close();
-  (void)key_store::LoadKeyStore(path);
+  std::filesystem::path s_Path{std::filesystem::temp_directory_path() / "sealed_keystore.json"};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << p_Content;
+  s_Ofs.close();
+  (void)key_store::LoadKeyStore(s_Path);
 }
 
 // ============================================================================
@@ -59,8 +63,8 @@ static void prepareKeyStore(const std::string &content) {
 // @brief Null pointer and undersized buffer must both be rejected.
 TEST(SealedKey, IsSealedKeyInvalid) {
   EXPECT_FALSE(IsSealedKey(nullptr, 0));
-  unsigned char buf[10] = {0};
-  EXPECT_FALSE(IsSealedKey(buf, sizeof(buf)));
+  unsigned char s_Buf[10]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  EXPECT_FALSE(IsSealedKey(s_Buf, sizeof(s_Buf)));
 }
 
 // ============================================================================
@@ -75,7 +79,7 @@ TEST(SealedKey, IsSealedKeyInvalid) {
  * Each key is provided as a single-element array of 16-byte hex strings so
  * that @c GetKeyData("SEALED_KEY", "KEY_SIGN_KEY", 0) works.
  */
-static const char *s_ValidKeystore = R"({
+static const char *c_ValidKeystore_ = R"({
         "SEALED_KEY": {
             "KEY_SIGN_KEY": ["00112233445566778899aabbccddeeff"],
             "KEY_ENC_KEY": ["ffeeddccbbaa99887766554433221100"]
@@ -90,20 +94,20 @@ static const char *s_ValidKeystore = R"({
 //        and confirm the plaintext matches.
 TEST(SealedKey, EncryptDecryptRoundTrip) {
   // Happy path: round trip with valid keystore
-  prepareKeyStore(s_ValidKeystore);
+  PrepareKeyStore(c_ValidKeystore_);
 
-  unsigned char sampleKey[sizeof(SealedKeyFile::encrypted_key)];
-  for (size_t i{0}; i < sizeof(sampleKey); i++) {
-    sampleKey[i] = static_cast<unsigned char>(i);
+  unsigned char s_SampleKey[sizeof(SealedKeyFile::encrypted_key)]; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  for (size_t i{0}; i < sizeof(s_SampleKey); i++) {
+    s_SampleKey[i] = static_cast<unsigned char>(i);
   }
-  unsigned char iv[sizeof(SealedKeyFile::iv)] = {0};
-  std::vector<unsigned char> sealed;
-  ASSERT_TRUE(Encrypt(sampleKey, sizeof(sampleKey), iv, 0, sealed));
-  EXPECT_TRUE(IsSealedKey(sealed.data(), sealed.size()));
-  std::vector<unsigned char> decrypted;
-  ASSERT_TRUE(Decrypt(sealed.data(), sealed.size(), decrypted));
-  EXPECT_EQ(decrypted.size(), sizeof(sampleKey));
-  EXPECT_EQ(memcmp(decrypted.data(), sampleKey, decrypted.size()), 0);
+  unsigned char s_Iv[sizeof(SealedKeyFile::iv)]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  std::vector<unsigned char> s_Sealed;
+  ASSERT_TRUE(Encrypt(s_SampleKey, sizeof(s_SampleKey), s_Iv, 0, s_Sealed));
+  EXPECT_TRUE(IsSealedKey(s_Sealed.data(), s_Sealed.size()));
+  std::vector<unsigned char> s_Decrypted;
+  ASSERT_TRUE(Decrypt(s_Sealed.data(), s_Sealed.size(), s_Decrypted));
+  EXPECT_EQ(s_Decrypted.size(), sizeof(s_SampleKey));
+  EXPECT_EQ(std::memcmp(s_Decrypted.data(), s_SampleKey, s_Decrypted.size()), 0);
 }
 
 // ============================================================================
@@ -113,18 +117,18 @@ TEST(SealedKey, EncryptDecryptRoundTrip) {
 // @brief Test combinations of correct/incorrect magic and correct/incorrect
 //        size to ensure both conditions are checked independently.
 TEST(SealedKey, IsSealedKeyEdgeCases) {
-  unsigned char buf[96] = {0};
+  unsigned char s_Buf[96]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
   // Correct magic but too short
-  std::copy_n(c_SealedKeyMagic_, sizeof(c_SealedKeyMagic_), buf);
-  EXPECT_FALSE(IsSealedKey(buf, sizeof(buf) - 1));
+  std::copy_n(c_SealedKeyMagic_, sizeof(c_SealedKeyMagic_), s_Buf);
+  EXPECT_FALSE(IsSealedKey(s_Buf, sizeof(s_Buf) - 1));
 
   // Correct magic and correct length should pass since IsSealedKey doesn't
   // inspect contents
-  EXPECT_TRUE(IsSealedKey(buf, sizeof(buf)));
+  EXPECT_TRUE(IsSealedKey(s_Buf, sizeof(s_Buf)));
 
   // Wrong magic, correct size
-  memset(buf, 0xff, sizeof(buf));
-  EXPECT_FALSE(IsSealedKey(buf, sizeof(buf)));
+  std::memset(s_Buf, 0xff, sizeof(s_Buf));
+  EXPECT_FALSE(IsSealedKey(s_Buf, sizeof(s_Buf)));
 }
 
 // ============================================================================
@@ -134,18 +138,18 @@ TEST(SealedKey, IsSealedKeyEdgeCases) {
 // @brief Null pointers, wrong sizes, and missing key-store entries should all
 //        cause @c Encrypt to return @c false.
 TEST(SealedKey, EncryptArgumentValidation) {
-  unsigned char key[sizeof(SealedKeyFile::encrypted_key)] = {0};
-  unsigned char iv[sizeof(SealedKeyFile::iv)] = {0};
-  std::vector<unsigned char> out;
+  unsigned char s_Key[sizeof(SealedKeyFile::encrypted_key)]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  unsigned char s_Iv[sizeof(SealedKeyFile::iv)]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  std::vector<unsigned char> s_Out;
 
-  // null pointers / invalid sizes
-  EXPECT_FALSE(Encrypt(nullptr, sizeof(key), iv, 0, out));
-  EXPECT_FALSE(Encrypt(key, sizeof(key) - 1, iv, 0, out));
-  EXPECT_FALSE(Encrypt(key, sizeof(key), nullptr, 0, out));
+  // null pointers/invalid sizes
+  EXPECT_FALSE(Encrypt(nullptr, sizeof(s_Key), s_Iv, 0, s_Out));
+  EXPECT_FALSE(Encrypt(s_Key, sizeof(s_Key) - 1, s_Iv, 0, s_Out));
+  EXPECT_FALSE(Encrypt(s_Key, sizeof(s_Key), nullptr, 0, s_Out));
 
   // Missing keystore entries
-  prepareKeyStore("{}");
-  EXPECT_FALSE(Encrypt(key, sizeof(key), iv, 0, out));
+  PrepareKeyStore("{}");
+  EXPECT_FALSE(Encrypt(s_Key, sizeof(s_Key), s_Iv, 0, s_Out));
 }
 
 // ============================================================================
@@ -157,17 +161,17 @@ TEST(SealedKey, EncryptArgumentValidation) {
 TEST(SealedKey, EncryptKeyStoreKeyLengthMismatch) {
   // Key store has an encryption key of wrong length to force AesEncryptCbc
   // failure
-  prepareKeyStore(R"({
+  PrepareKeyStore(R"({
         "SEALED_KEY": {
             "KEY_SIGN_KEY": ["00112233445566778899aabbccddeeff"],
             "KEY_ENC_KEY": ["00"]
         }
     })");
 
-  unsigned char key[sizeof(SealedKeyFile::encrypted_key)] = {0};
-  unsigned char iv[sizeof(SealedKeyFile::iv)] = {0};
-  std::vector<unsigned char> out;
-  EXPECT_FALSE(Encrypt(key, sizeof(key), iv, 0, out));
+  unsigned char s_Key[sizeof(SealedKeyFile::encrypted_key)]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  unsigned char s_Iv[sizeof(SealedKeyFile::iv)]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  std::vector<unsigned char> s_Out;
+  EXPECT_FALSE(Encrypt(s_Key, sizeof(s_Key), s_Iv, 0, s_Out));
 }
 
 // ============================================================================
@@ -177,21 +181,21 @@ TEST(SealedKey, EncryptKeyStoreKeyLengthMismatch) {
 // @brief Overlapping buffers, null pointers, and zero-length inputs must all
 //        be rejected by @c Decrypt.
 TEST(SealedKey, DecryptArgumentValidation) {
-  std::vector<unsigned char> v(10);
+  std::vector<unsigned char> s_V(10);
   // Overlapping buffers should be rejected early
-  EXPECT_FALSE(Decrypt(v.data(), v.size(), v));
+  EXPECT_FALSE(Decrypt(s_V.data(), s_V.size(), s_V));
   // null/zero length
-  std::vector<unsigned char> out;
-  EXPECT_FALSE(Decrypt(nullptr, 0, out));
-  EXPECT_FALSE(Decrypt(v.data(), 0, out));
+  std::vector<unsigned char> s_Out;
+  EXPECT_FALSE(Decrypt(nullptr, 0, s_Out));
+  EXPECT_FALSE(Decrypt(s_V.data(), 0, s_Out));
 }
 
 // @brief Garbage data that does not contain a valid sealed-key header must be
 //        rejected.
 TEST(SealedKey, DecryptWithInvalidInputs) {
-  std::vector<unsigned char> out;
-  unsigned char garbage[32] = {0};
-  EXPECT_FALSE(Decrypt(garbage, sizeof(garbage), out));
+  std::vector<unsigned char> s_Out;
+  unsigned char s_Garbage[32]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  EXPECT_FALSE(Decrypt(s_Garbage, sizeof(s_Garbage), s_Out));
 }
 
 // ============================================================================
@@ -201,40 +205,40 @@ TEST(SealedKey, DecryptWithInvalidInputs) {
 // @brief Encrypt a valid sealed key, then flip the last byte (part of the HMAC
 //        tag). Decryption must fail because the tag no longer matches.
 TEST(SealedKey, DecryptHmacMismatch) {
-  prepareKeyStore(s_ValidKeystore);
+  PrepareKeyStore(c_ValidKeystore_);
 
-  unsigned char sampleKey[sizeof(SealedKeyFile::encrypted_key)];
-  for (size_t i{0}; i < sizeof(sampleKey); i++) {
-    sampleKey[i] = static_cast<unsigned char>(i);
+  unsigned char s_SampleKey[sizeof(SealedKeyFile::encrypted_key)]; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  for (size_t i{0}; i < sizeof(s_SampleKey); i++) {
+    s_SampleKey[i] = static_cast<unsigned char>(i);
   }
-  unsigned char iv[sizeof(SealedKeyFile::iv)] = {0};
-  std::vector<unsigned char> sealed;
-  ASSERT_TRUE(Encrypt(sampleKey, sizeof(sampleKey), iv, 0, sealed));
+  unsigned char s_Iv[sizeof(SealedKeyFile::iv)]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  std::vector<unsigned char> s_Sealed;
+  ASSERT_TRUE(Encrypt(s_SampleKey, sizeof(s_SampleKey), s_Iv, 0, s_Sealed));
 
   // Flip a bit in the HMAC area (last byte)
-  sealed.back() ^= 1;
-  std::vector<unsigned char> decrypted;
-  EXPECT_FALSE(Decrypt(sealed.data(), sealed.size(), decrypted));
+  s_Sealed.back() ^= 1;
+  std::vector<unsigned char> s_Decrypted;
+  EXPECT_FALSE(Decrypt(s_Sealed.data(), s_Sealed.size(), s_Decrypted));
 }
 
 // ============================================================================
-// Missing / wrong key-store entries on decrypt
+// Missing/wrong key-store entries on decrypt
 // ============================================================================
 
 // @brief After encrypting with a valid key store, load an empty store so that
 //        @c GetKeyData throws, causing @c Decrypt to fail gracefully.
 TEST(SealedKey, DecryptMissingKeys) {
   // Create a valid sealed blob then clear keystore
-  prepareKeyStore(s_ValidKeystore);
-  unsigned char sampleKey[sizeof(SealedKeyFile::encrypted_key)] = {0};
-  unsigned char iv[sizeof(SealedKeyFile::iv)] = {0};
-  std::vector<unsigned char> sealed;
-  ASSERT_TRUE(Encrypt(sampleKey, sizeof(sampleKey), iv, 0, sealed));
+  PrepareKeyStore(c_ValidKeystore_);
+  unsigned char s_SampleKey[sizeof(SealedKeyFile::encrypted_key)]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  unsigned char s_Iv[sizeof(SealedKeyFile::iv)]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  std::vector<unsigned char> s_Sealed;
+  ASSERT_TRUE(Encrypt(s_SampleKey, sizeof(s_SampleKey), s_Iv, 0, s_Sealed));
 
   // Load empty store so GetKeyData will throw
-  prepareKeyStore("{}");
-  std::vector<unsigned char> decrypted;
-  EXPECT_FALSE(Decrypt(sealed.data(), sealed.size(), decrypted));
+  PrepareKeyStore("{}");
+  std::vector<unsigned char> s_Decrypted;
+  EXPECT_FALSE(Decrypt(s_Sealed.data(), s_Sealed.size(), s_Decrypted));
 }
 
 // @brief Encrypt with a valid key store, then swap in a store whose @c
@@ -242,20 +246,20 @@ TEST(SealedKey, DecryptMissingKeys) {
 //        should fail, causing @c Decrypt to return @c false.
 TEST(SealedKey, DecryptWrongEncKey) {
   // Create a good sealed blob
-  prepareKeyStore(s_ValidKeystore);
-  unsigned char sampleKey[sizeof(SealedKeyFile::encrypted_key)] = {0};
-  unsigned char iv[sizeof(SealedKeyFile::iv)] = {0};
-  std::vector<unsigned char> sealed;
-  ASSERT_TRUE(Encrypt(sampleKey, sizeof(sampleKey), iv, 0, sealed));
+  PrepareKeyStore(c_ValidKeystore_);
+  unsigned char s_SampleKey[sizeof(SealedKeyFile::encrypted_key)]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  unsigned char s_Iv[sizeof(SealedKeyFile::iv)]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
+  std::vector<unsigned char> s_Sealed;
+  ASSERT_TRUE(Encrypt(s_SampleKey, sizeof(s_SampleKey), s_Iv, 0, s_Sealed));
 
   // Now change keystore so encryption key is wrong length -> decryption should
   // fail
-  prepareKeyStore(R"({
+  PrepareKeyStore(R"({
         "SEALED_KEY": {
             "KEY_SIGN_KEY": ["00112233445566778899aabbccddeeff"],
             "KEY_ENC_KEY": ["00"]
         }
     })");
-  std::vector<unsigned char> decrypted;
-  EXPECT_FALSE(Decrypt(sealed.data(), sealed.size(), decrypted));
+  std::vector<unsigned char> s_Decrypted;
+  EXPECT_FALSE(Decrypt(s_Sealed.data(), s_Sealed.size(), s_Decrypted));
 }

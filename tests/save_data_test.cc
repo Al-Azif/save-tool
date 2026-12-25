@@ -1,6 +1,3 @@
-// This is an open source non-commercial project. Dear PVS-Studio, please check it.
-// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
-
 /*
  * File: save_data_test.cc
  *
@@ -17,17 +14,25 @@
 // C
 
 // C++
-#include <algorithm>
-#include <filesystem> // std::filesystem::exists, std::filesystem::file_size, std::filesystem::path, std::filesystem::remove_all
-#include <fstream>    // std::ofstream, std::ifstream
-#include <utility>
+#include <algorithm>  // std::all_of, std::equal
+#include <cstddef>    // size_t
+#include <cstdint>    // uint32_t, uint64_t
+#include <filesystem> // std::filesystem::create_directory, std::filesystem::path, std::filesystem::remove, std::filesystem::remove_all, std::filesystem::resize_file, std::filesystem::temp_directory_path
+#include <fstream>    // std::ofstream
+#include <ios>        // std::ios::binary
+#include <string>     // std::string
+#include <utility>    // std::move, std::pair
 #include <vector>     // std::vector
 
 // Other libraries
-#include <gtest/gtest.h> // testing::Test, EXPECT_*
-#include <openssl/sha.h> // SHA256_DIGEST_LENGTH
+#include <gtest/gtest.h>  // ASSERT_EQ, ASSERT_LT, ASSERT_NE, ASSERT_TRUE, EXPECT_EQ, EXPECT_FALSE, EXPECT_NE, EXPECT_TRUE, TEST
+#include <openssl/evp.h>  // EVP_sha256
+#include <openssl/hmac.h> // HMAC
+#include <openssl/sha.h>  // SHA256_DIGEST_LENGTH
 
 // This Project's
+#include "mapped_buffer.h" // MappedBuffer
+#include "pfs.h"           // pfs::PFS_FORMAT_32_SIGNED, pfs::PfsCreateImage, pfs::PfsEstimateImageBlocks, pfs::PfsImageLayout, pfs::PfsInitializeContext, pfs::PfsMakeContext, pfs::PfsReadBlocks
 
 // Banned
 #include "../external/banned/banned.h"
@@ -115,15 +120,15 @@ TEST(SaveData, FreshImagePaddingAndBackup) {
   ASSERT_TRUE(std::filesystem::create_directory(dir));
   struct Cleanup {
     std::filesystem::path path;
-    ~Cleanup() { std::filesystem::remove_all(path); }
+    ~Cleanup() {
+      std::filesystem::remove_all(path);
+    }
   } cleanup{dir};
 
   std::ofstream(dir / "data", std::ios::binary).put('x');
   std::vector<unsigned char> image;
   pfs::PfsImageLayout layout;
-  auto build = [&](uint32_t blocks) {
-    return pfs::PfsCreateImage(dir.string(), blockSize, pfs::PFS_FORMAT_32_SIGNED, true, true, 2, std::vector<unsigned char>(16), blocks, image, &layout);
-  };
+  auto build = [&](uint32_t blocks) { return pfs::PfsCreateImage(dir.string(), blockSize, pfs::PFS_FORMAT_32_SIGNED, true, true, 2, std::vector<unsigned char>(16), blocks, image, &layout); };
   for (auto [blocks, expected] : std::vector<std::pair<uint32_t, uint64_t>>{{128, 79}, {200, 115}, {320, 175}, {321, 176}, {322, 176}, {330, 180}, {352, 191}, {688, 359}, {1024, 527}}) {
     ASSERT_TRUE(build(blocks));
     ASSERT_EQ(layout.backup_block, expected);
@@ -175,6 +180,36 @@ TEST(SaveData, FreshImagePaddingAndBackup) {
   data = ctx.image_data.data();
   EXPECT_TRUE(std::equal(data, data + blockSize, data + 63 * blockSize));
   EXPECT_TRUE(std::all_of(data + 73 * blockSize, data + 96 * blockSize, zero));
+
+  // Inspect the ciphertext through the block reader, then independently
+  // recompute the expected digests at fixed wire offsets with OpenSSL.
+  auto reader = pfs::PfsMakeContext(ctx.image_data);
+  reader.enc_data_key = ctx.enc_data_key;
+  reader.enc_tweak_key = ctx.enc_tweak_key;
+  ASSERT_TRUE(pfs::PfsInitializeContext(reader));
+  ASSERT_TRUE(reader.is_encrypted);
+  std::vector<unsigned char> inodeBlock(blockSize), leaf(blockSize), inodePointers(blockSize), payload(blockSize);
+  ASSERT_TRUE(pfs::PfsReadBlocks(reader, 2, inodeBlock.data(), 1));
+  ASSERT_TRUE(pfs::PfsReadBlocks(reader, 72, leaf.data(), 1));
+  ASSERT_TRUE(pfs::PfsReadBlocks(reader, 1, inodePointers.data(), 1));
+  auto checkDigest = [&](const std::vector<unsigned char> &plain, const unsigned char *expected) {
+    unsigned char digest[SHA256_DIGEST_LENGTH]{};
+    unsigned int length{0};
+    ASSERT_NE(HMAC(EVP_sha256(), ctx.sig_hmac_key.data(), static_cast<int>(ctx.sig_hmac_key.size()), plain.data(), plain.size(), digest, &length), nullptr);
+    ASSERT_EQ(length, SHA256_DIGEST_LENGTH);
+    EXPECT_TRUE(std::equal(digest, digest + length, expected)); };
+  constexpr size_t direct{6 * 712 + 0x64};
+  ASSERT_TRUE(pfs::PfsReadBlocks(reader, 31, payload.data(), 1));
+  EXPECT_TRUE(std::all_of(payload.begin(), payload.end(), [](unsigned char b) { return b == 1; }));
+  checkDigest(payload, inodeBlock.data() + direct);
+  ASSERT_TRUE(pfs::PfsReadBlocks(reader, 64, payload.data(), 1));
+  EXPECT_TRUE(std::all_of(payload.begin(), payload.end(), [](unsigned char b) { return b == 33; }));
+  checkDigest(payload, leaf.data() + 20 * 36);
+  checkDigest(leaf, inodeBlock.data() + direct + 12 * 36);
+  checkDigest(inodeBlock, data + 0xb8);
+  checkDigest(inodePointers, data + 0x298);
+  ASSERT_TRUE(pfs::PfsReadBlocks(reader, 14, payload.data(), 1));
+  checkDigest(payload, inodePointers.data());
 
   // A full allocation needs an extra block, including in the SFO estimate.
   std::filesystem::remove(dir / "out");

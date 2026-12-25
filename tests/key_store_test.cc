@@ -15,21 +15,31 @@
 // C
 
 // C++
+#include <atomic>       // std::atomic
 #include <chrono>       // std::chrono::milliseconds
+#include <cstddef>      // size_t
+#include <cstdint>      // uint8_t, uintmax_t
 #include <filesystem>   // std::filesystem::create_directory, std::filesystem::exists, std::filesystem::path, std::filesystem::permissions, std::filesystem::perms::none, std::filesystem::perms::owner_all, std::filesystem::remove_all, std::filesystem::temp_directory_path
-#include <fstream>      // std::ofstream, std::ifstream
-#include <string>       // std::string
+#include <fstream>      // std::ofstream
+#include <ios>          // std::ios::binary
+#include <limits>       // std::numeric_limits
+#include <optional>     // std::optional
+#include <ostream>      // std::ostream
+#include <stdexcept>    // std::invalid_argument, std::out_of_range, std::runtime_error
+#include <string>       // std::string, std::string::npos
+#include <string_view>  // std::string_view
 #include <system_error> // std::error_code
-#include <thread>       // std::thread
+#include <thread>       // std::this_thread::sleep_for, std::thread
+#include <type_traits>  // std::is_integral
 #include <vector>       // std::vector
 
 // Other libraries
-#include <gtest/gtest.h> // testing::Test, EXPECT_*
+#include <gtest/gtest.h> // ASSERT_EQ, ASSERT_TRUE, EXPECT_EQ, EXPECT_FALSE, EXPECT_NE, EXPECT_THROW, EXPECT_TRUE, FAIL, SUCCEED, TEST
 
 // This Project's
 
 // Banned
-#include "../external/banned/banned.h"
+#include "banned.h"
 
 using namespace key_store;
 
@@ -44,8 +54,8 @@ using namespace key_store;
 struct TestOstreamable {
   int v;
 };
-std::ostream &operator<<(std::ostream &os, const TestOstreamable &t) {
-  return os << "T" << t.v;
+std::ostream &operator<<(std::ostream &p_Os, const TestOstreamable &p_T) {
+  return p_Os << "T" << p_T.v;
 }
 
 // Helper type whose stream operator throws a non-std exception; used to
@@ -62,20 +72,20 @@ inline std::ostream &operator<<(std::ostream & /*os*/, const ThrowingOstreamable
  * Any pre-existing file or directory at the returned path is removed first so
  * that each test starts with a blank slate.
  *
- * @param[in] name Leaf name appended to the system temp directory.
+ * @param[in] p_Name Leaf name appended to the system temp directory.
  * @return Full path to the (now non-existent) temporary location.
  */
-static std::filesystem::path makeTempPath(const std::string &name) {
-  std::filesystem::path p{std::filesystem::temp_directory_path() / name};
+static std::filesystem::path MakeTempPath(const std::string &p_Name) {
+  std::filesystem::path s_Path{std::filesystem::temp_directory_path() / p_Name};
   try {
-    if (std::filesystem::exists(p)) {
-      std::error_code ec;
-      std::filesystem::remove_all(p, ec);
-      (void)ec;
+    if (std::filesystem::exists(s_Path)) {
+      std::error_code s_ErrorCode;
+      std::filesystem::remove_all(s_Path, s_ErrorCode);
+      (void)s_ErrorCode;
     }
   } catch (...) {
   }
-  return p;
+  return s_Path;
 }
 
 // ============================================================================
@@ -84,10 +94,10 @@ static std::filesystem::path makeTempPath(const std::string &name) {
 
 // @brief Valid hex string (mixed case) should produce the expected bytes.
 TEST(KeyStoreUtils, HexStringToBytesValid) {
-  std::vector<uint8_t> v{key_store_utils::HexStringToBytes("0a1B")};
-  ASSERT_EQ(v.size(), 2);
-  EXPECT_EQ(v[0], 0x0a);
-  EXPECT_EQ(v[1], 0x1b);
+  std::vector<uint8_t> s_V{key_store_utils::HexStringToBytes("0a1B")};
+  ASSERT_EQ(s_V.size(), 2);
+  EXPECT_EQ(s_V[0], 0x0a);
+  EXPECT_EQ(s_V[1], 0x1b);
 }
 
 // @brief Empty, odd-length, and non-hex strings must all throw @c
@@ -106,27 +116,58 @@ TEST(KeyStoreUtils, HexStringToBytesInvalid) {
 //        dot-path and array-index lookups return the correct bytes. Also
 //        confirm that calling @c GetKeyData with zero arguments throws.
 TEST(KeyStore, LoadAndGetKey) {
-  std::filesystem::path path{makeTempPath("keystore_test.json")};
-  std::ofstream ofs(path);
-  ofs << R"({
+  std::filesystem::path s_Path{MakeTempPath("keystore_test.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({
       "A": { "B": "010203" },
       "arr": [ "aa", "bb" ]
     })";
-  ofs.close();
+  s_Ofs.close();
 
-  EXPECT_TRUE(LoadKeyStore(path));
-  std::vector<unsigned char> data{GetKeyData("A", "B")};
-  ASSERT_EQ(data.size(), 3);
-  EXPECT_EQ(data[0], 0x01);
-  EXPECT_EQ(data[1], 0x02);
-  EXPECT_EQ(data[2], 0x03);
+  EXPECT_TRUE(LoadKeyStore(s_Path));
+  std::vector<unsigned char> s_Data{GetKeyData("A", "B")};
+  ASSERT_EQ(s_Data.size(), 3);
+  EXPECT_EQ(s_Data[0], 0x01);
+  EXPECT_EQ(s_Data[1], 0x02);
+  EXPECT_EQ(s_Data[2], 0x03);
 
   // Array index lookup
-  std::vector<uint8_t> arr0{GetKeyData("arr", 0)};
-  ASSERT_EQ(arr0.size(), 1);
-  EXPECT_EQ(arr0[0], 0xaa);
+  std::vector<uint8_t> s_Arr0{GetKeyData("arr", 0)};
+  ASSERT_EQ(s_Arr0.size(), 1);
+  EXPECT_EQ(s_Arr0[0], 0xaa);
   // Call with no args should trigger invalid_argument; ignore nodiscard
   EXPECT_THROW((void)GetKeyData(), std::invalid_argument);
+}
+
+// @brief LoadKeyStoreFromBuffer publishes the same object as a file load and
+//        rejects NULL, empty, oversize, non-object, and malformed input.
+TEST(KeyStore, LoadKeyStoreFromBuffer) {
+  const std::string s_Json{R"({"A":{"B":"010203"}})"};
+  EXPECT_TRUE(LoadKeyStoreFromBuffer(reinterpret_cast<const unsigned char *>(s_Json.data()), s_Json.size()));
+  EXPECT_TRUE(IsKeyStoreLoaded());
+  std::vector<unsigned char> s_Data{GetKeyData("A", "B")};
+  ASSERT_EQ(s_Data.size(), 3);
+  EXPECT_EQ(s_Data[0], 0x01);
+  EXPECT_EQ(s_Data[1], 0x02);
+  EXPECT_EQ(s_Data[2], 0x03);
+
+  EXPECT_FALSE(LoadKeyStoreFromBuffer(nullptr, s_Json.size()));
+  EXPECT_FALSE(IsKeyStoreLoaded());
+
+  EXPECT_FALSE(LoadKeyStoreFromBuffer(reinterpret_cast<const unsigned char *>(s_Json.data()), 0));
+  EXPECT_FALSE(IsKeyStoreLoaded());
+
+  const std::string s_Array{"[1]"};
+  EXPECT_FALSE(LoadKeyStoreFromBuffer(reinterpret_cast<const unsigned char *>(s_Array.data()), s_Array.size()));
+  EXPECT_FALSE(IsKeyStoreLoaded());
+
+  const std::string s_Bad{"{ not json"};
+  EXPECT_FALSE(LoadKeyStoreFromBuffer(reinterpret_cast<const unsigned char *>(s_Bad.data()), s_Bad.size()));
+  EXPECT_FALSE(IsKeyStoreLoaded());
+
+  std::string s_Large(static_cast<size_t>(c_MaxKeyStoreSize_) + 1, 'x');
+  EXPECT_FALSE(LoadKeyStoreFromBuffer(reinterpret_cast<const unsigned char *>(s_Large.data()), s_Large.size()));
+  EXPECT_FALSE(IsKeyStoreLoaded());
 }
 
 // ============================================================================
@@ -138,8 +179,8 @@ TEST(KeyStore, LoadAndGetKey) {
 TEST(KeyStoreUtils, ToJsonKeyStringConversions) {
   EXPECT_EQ(key_store_utils::ToJsonKeyStringImpl(std::string("foo")), "foo");
   EXPECT_EQ(key_store_utils::ToJsonKeyStringImpl(std::string_view("bar")), "bar");
-  const char literal[] = "baz";
-  EXPECT_EQ(key_store_utils::ToJsonKeyStringImpl(literal), "baz");
+  const char c_Literal_[] = "baz";
+  EXPECT_EQ(key_store_utils::ToJsonKeyStringImpl(c_Literal_), "baz");
   EXPECT_EQ(key_store_utils::ToJsonKeyStringImpl("qux"), "qux");
   EXPECT_THROW((void)key_store_utils::ToJsonKeyStringImpl(static_cast<const char *>(nullptr)), std::invalid_argument);
   EXPECT_EQ(key_store_utils::ToJsonKeyStringImpl(123), "123");
@@ -163,65 +204,65 @@ TEST(KeyStore, LoadKeyStoreInvalid) {
   // Empty path
   EXPECT_FALSE(LoadKeyStore(std::filesystem::path()));
   // Non-existent file
-  EXPECT_FALSE(LoadKeyStore(makeTempPath("nonexistent.json")));
+  EXPECT_FALSE(LoadKeyStore(MakeTempPath("nonexistent.json")));
   // Directory instead of file
-  std::filesystem::path dir{std::filesystem::temp_directory_path() / "keystore_dir"};
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directory(dir);
-  EXPECT_FALSE(LoadKeyStore(dir));
-  std::filesystem::remove_all(dir);
+  std::filesystem::path s_Dir{std::filesystem::temp_directory_path() / "keystore_dir"};
+  std::filesystem::remove_all(s_Dir);
+  std::filesystem::create_directory(s_Dir);
+  EXPECT_FALSE(LoadKeyStore(s_Dir));
+  std::filesystem::remove_all(s_Dir);
 
   // Empty file
-  std::filesystem::path path{makeTempPath("empty.json")};
-  std::ofstream ofs(path);
-  ofs.close();
-  EXPECT_FALSE(LoadKeyStore(path));
+  std::filesystem::path s_Path{MakeTempPath("empty.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs.close();
+  EXPECT_FALSE(LoadKeyStore(s_Path));
 
   // Too large file
-  std::filesystem::path large{makeTempPath("large.json")};
+  std::filesystem::path s_Large{MakeTempPath("large.json")};
   {
-    std::ofstream ofs2(large, std::ios::binary);
-    // Write one more than c_MaxKeystoreSize_
-    std::string chunk(1024, 'x');
-    for (uintmax_t i{0}; i <= c_MaxKeystoreSize_ / chunk.size(); ++i) {
-      ofs2 << chunk;
+    std::ofstream s_Ofs2(s_Large, std::ios::binary);
+    // Write one more than c_MaxKeyStoreSize_
+    std::string c_Chunk_(1024, 'x');
+    for (uintmax_t i{0}; i <= c_MaxKeyStoreSize_ / c_Chunk_.size(); ++i) {
+      s_Ofs2 << c_Chunk_;
     }
   }
-  EXPECT_FALSE(LoadKeyStore(large));
+  EXPECT_FALSE(LoadKeyStore(s_Large));
 
   // Invalid JSON
-  std::filesystem::path bad{makeTempPath("bad.json")};
-  std::ofstream ofs3(bad);
-  ofs3 << "{ not valid json ";
-  ofs3.close();
-  EXPECT_FALSE(LoadKeyStore(bad));
+  std::filesystem::path s_Bad{MakeTempPath("bad.json")};
+  std::ofstream s_Ofs3(s_Bad);
+  s_Ofs3 << "{ not valid json ";
+  s_Ofs3.close();
+  EXPECT_FALSE(LoadKeyStore(s_Bad));
 
   // Trailing data
-  std::filesystem::path trailing{makeTempPath("trail.json")};
+  std::filesystem::path s_Trailing{MakeTempPath("trail.json")};
   {
-    std::ofstream ofs4(trailing);
-    ofs4 << "{} garbage";
+    std::ofstream s_Ofs4(s_Trailing);
+    s_Ofs4 << "{} garbage";
   }
-  EXPECT_FALSE(LoadKeyStore(trailing));
+  EXPECT_FALSE(LoadKeyStore(s_Trailing));
 
   // Root not object
-  std::filesystem::path root{makeTempPath("root.json")};
+  std::filesystem::path s_Root{MakeTempPath("root.json")};
   {
-    std::ofstream ofs5(root);
-    ofs5 << "[]";
+    std::ofstream s_Ofs5(s_Root);
+    s_Ofs5 << "[]";
   }
-  EXPECT_FALSE(LoadKeyStore(root));
+  EXPECT_FALSE(LoadKeyStore(s_Root));
 
   // Unreadable file (permissions)
-  std::filesystem::path perm{makeTempPath("perm.json")};
+  std::filesystem::path s_Perm{MakeTempPath("perm.json")};
   {
-    std::ofstream ofs6(perm);
-    ofs6 << "{}";
+    std::ofstream s_Ofs6(s_Perm);
+    s_Ofs6 << "{}";
   }
-  std::filesystem::permissions(perm, std::filesystem::perms::none);
-  EXPECT_FALSE(LoadKeyStore(perm));
+  std::filesystem::permissions(s_Perm, std::filesystem::perms::none);
+  EXPECT_FALSE(LoadKeyStore(s_Perm));
   // Restore for cleanup
-  std::filesystem::permissions(perm, std::filesystem::perms::owner_all);
+  std::filesystem::permissions(s_Perm, std::filesystem::perms::owner_all);
 }
 
 // ============================================================================
@@ -232,16 +273,16 @@ TEST(KeyStore, LoadKeyStoreInvalid) {
 //        TryGetKeyData soft fallback when the store is loaded.
 TEST(KeyStore, GetKeyDataErrors) {
   // Ensure uninitialized store
-  std::filesystem::path badfile{makeTempPath("doesnotexist.json")};
-  EXPECT_FALSE(LoadKeyStore(badfile));
+  std::filesystem::path s_BadFile{MakeTempPath("doesnotexist.json")};
+  EXPECT_FALSE(LoadKeyStore(s_BadFile));
   EXPECT_THROW((void)GetKeyData("any"), std::runtime_error);
 
   // Load simple store for further error tests
-  std::filesystem::path path{makeTempPath("keystore_error.json")};
-  std::ofstream ofs(path);
-  ofs << R"({"x": "00", "y": ["01"], "z": 123, "w": "zz"})";
-  ofs.close();
-  EXPECT_TRUE(LoadKeyStore(path));
+  std::filesystem::path s_Path{MakeTempPath("keystore_error.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({"x": "00", "y": ["01"], "z": 123, "w": "zz"})";
+  s_Ofs.close();
+  EXPECT_TRUE(LoadKeyStore(s_Path));
 
   // Missing key
   EXPECT_THROW((void)GetKeyData("nope"), std::out_of_range);
@@ -255,15 +296,15 @@ TEST(KeyStore, GetKeyDataErrors) {
   EXPECT_THROW((void)GetKeyData("w"), std::invalid_argument);
 
   // TryGetKeyData should return nullopt instead of throwing
-  std::optional<std::vector<uint8_t>> opt{TryGetKeyData("nope")};
-  EXPECT_FALSE(opt.has_value());
-  opt = TryGetKeyData("y", -5);
-  EXPECT_FALSE(opt.has_value());
+  std::optional<std::vector<uint8_t>> s_Opt{TryGetKeyData("nope")};
+  EXPECT_FALSE(s_Opt.has_value());
+  s_Opt = TryGetKeyData("y", -5);
+  EXPECT_FALSE(s_Opt.has_value());
 
   // Also test successful TryGetKeyData mirrors GetKeyData
-  opt = TryGetKeyData("x");
-  ASSERT_TRUE(opt.has_value());
-  EXPECT_EQ(opt->size(), 1);
+  s_Opt = TryGetKeyData("x");
+  ASSERT_TRUE(s_Opt.has_value());
+  EXPECT_EQ(s_Opt->size(), 1);
 }
 
 // ============================================================================
@@ -274,38 +315,39 @@ TEST(KeyStore, GetKeyDataErrors) {
 //        Also exercises negative integer keys and the 128-bit overflow guard.
 TEST(KeyStore, GetKeyDataNumericObjectAndOverflow) {
   // Prepare JSON with numeric string key and array
-  std::filesystem::path path{makeTempPath("numeric.json")};
-  std::ofstream ofs(path);
-  ofs << R"({"123": "0a", "arr": ["01"]})";
-  ofs.close();
-  EXPECT_TRUE(LoadKeyStore(path));
+  std::filesystem::path s_Path{MakeTempPath("numeric.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({"123": "0a", "arr": ["01"]})";
+  s_Ofs.close();
+  EXPECT_TRUE(LoadKeyStore(s_Path));
 
   // Integer argument should be treated as string when node is object
-  std::vector<uint8_t> v{GetKeyData(123)};
-  ASSERT_EQ(v.size(), 1);
-  EXPECT_EQ(v[0], 0x0a);
+  std::vector<uint8_t> s_V{GetKeyData(123)};
+  ASSERT_EQ(s_V.size(), 1);
+  EXPECT_EQ(s_V[0], 0x0a);
   // Negative integer treated as string when object has a "-5" key
-  ofs.close();
+  s_Ofs.close();
   // Reopen with additional negative key
-  std::ofstream ofs4(path);
-  ofs4 << R"({"123": "0a", "-5": "ff", "arr": ["01"]})";
-  ofs4.close();
-  EXPECT_TRUE(LoadKeyStore(path));
-  std::vector<uint8_t> v2{GetKeyData(-5)};
-  ASSERT_EQ(v2.size(), 1);
-  EXPECT_EQ(v2[0], 0xff);
+  std::ofstream s_Ofs4(s_Path);
+  s_Ofs4 << R"({"123": "0a", "-5": "ff", "arr": ["01"]})";
+  s_Ofs4.close();
+  EXPECT_TRUE(LoadKeyStore(s_Path));
+  std::vector<uint8_t> s_V2{GetKeyData(-5)};
+  ASSERT_EQ(s_V2.size(), 1);
+  EXPECT_EQ(s_V2[0], 0xff);
 
   // Overflow index for unsigned type
   // Attempt to use a type larger than size_t to hit the overflow check; this
   // requires the type to be integral and larger than size_t. On our platform
   // unsigned __int128 is not considered integral so we skip the call entirely.
 #ifdef __SIZEOF_INT128__
-  using big_t = unsigned __int128;
-  if constexpr (std::is_integral<big_t>::value && sizeof(big_t) > sizeof(size_t)) {
-    EXPECT_THROW((void)GetKeyData("arr", (big_t)std::numeric_limits<size_t>::max() + 1), std::out_of_range);
+  // __extension__ silences GCC's -Wpedantic error on the non-standard __int128
+  __extension__ using BigT = unsigned __int128;
+  if constexpr (std::is_integral<BigT>::value && sizeof(BigT) > sizeof(size_t)) {
+    EXPECT_THROW((void)GetKeyData("arr", (BigT)std::numeric_limits<size_t>::max() + 1), std::out_of_range);
   } else {
-    // Cannot test overflow because big_t isn't treated as integral
-    SUCCEED() << "skipped overflow test for big_t";
+    // Cannot test overflow because BigT isn't treated as integral
+    SUCCEED() << "skipped overflow test for BigT";
   }
 #else
   SUCCEED() << "no big type available to test overflow";
@@ -322,11 +364,11 @@ TEST(KeyStore, GetKeyDataNumericObjectAndOverflow) {
 // @brief A JSON null value must be reported as a type error (runtime_error),
 //        not as a missing key.
 TEST(KeyStore, GetKeyDataNullValue) {
-  std::filesystem::path path{makeTempPath("null.json")};
-  std::ofstream ofs(path);
-  ofs << R"({ "foo": null })";
-  ofs.close();
-  EXPECT_TRUE(LoadKeyStore(path));
+  std::filesystem::path s_Path{MakeTempPath("null.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({ "foo": null })";
+  s_Ofs.close();
+  EXPECT_TRUE(LoadKeyStore(s_Path));
   EXPECT_THROW((void)GetKeyData("foo"), std::runtime_error);
 }
 
@@ -345,12 +387,12 @@ TEST(KeyStoreUtils, IsHexDigitAndUnicodeEscape) {
   EXPECT_FALSE(key_store_utils::IsHexDigit('g'));
   EXPECT_FALSE(key_store_utils::IsHexDigit(' '));
 
-  std::string out;
-  key_store_utils::AppendUnicodeEscape('\n', out);
-  EXPECT_EQ(out, "\\u000A"); // Newline encoded
-  out.clear();
-  key_store_utils::AppendUnicodeEscape(static_cast<char>(0x7F), out);
-  EXPECT_EQ(out, "\\u007F");
+  std::string s_Out;
+  key_store_utils::AppendUnicodeEscape('\n', s_Out);
+  EXPECT_EQ(s_Out, "\\u000A"); // Newline encoded
+  s_Out.clear();
+  key_store_utils::AppendUnicodeEscape(static_cast<char>(0x7F), s_Out);
+  EXPECT_EQ(s_Out, "\\u007F");
 }
 
 // ============================================================================
@@ -375,26 +417,26 @@ TEST(KeyStoreUtils, ToJsonKeyStringOstreamableArithmetic) {
 //        contain an escaped representation of the parent key.
 TEST(KeyStore, EscapedKeyPath) {
   // Build a keystore with weird characters in keys
-  std::filesystem::path path{makeTempPath("weird_keystore.json")};
-  std::ofstream ofs(path);
-  ofs << R"({
+  std::filesystem::path s_Path{MakeTempPath("weird_keystore.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({
       "line\nbreak": { "sub\"key": "aa" }
     })";
-  ofs.close();
+  s_Ofs.close();
 
-  EXPECT_TRUE(LoadKeyStore(path));
-  std::vector<uint8_t> data{GetKeyData(std::string("line\nbreak"), std::string("sub\"key"))};
-  ASSERT_EQ(data.size(), 1);
-  EXPECT_EQ(data[0], 0xaa);
+  EXPECT_TRUE(LoadKeyStore(s_Path));
+  std::vector<uint8_t> s_Data{GetKeyData(std::string("line\nbreak"), std::string("sub\"key"))};
+  ASSERT_EQ(s_Data.size(), 1);
+  EXPECT_EQ(s_Data[0], 0xaa);
 
   // Request a missing subkey and inspect the exception message for an escaped newline
   try {
     (void)GetKeyData("line\nbreak", "missing");
     FAIL() << "Expected out_of_range";
   } catch (const std::out_of_range &e) {
-    std::string msg{e.what()};
-    EXPECT_NE(msg.find("\\n"), std::string::npos);
-    EXPECT_NE(msg.find("missing"), std::string::npos);
+    std::string s_Msg{e.what()};
+    EXPECT_NE(s_Msg.find("\\n"), std::string::npos);
+    EXPECT_NE(s_Msg.find("missing"), std::string::npos);
   }
 }
 
@@ -405,14 +447,14 @@ TEST(KeyStore, EscapedKeyPath) {
 // @brief Passing a null @c const char* to @c TryGetKeyData should return @c
 //        std::nullopt rather than crashing.
 TEST(KeyStore, TryGetKeyDataNullConversion) {
-  std::filesystem::path path{makeTempPath("basic.json")};
-  std::ofstream ofs(path);
-  ofs << R"({ "foo": "00" })";
-  ofs.close();
-  EXPECT_TRUE(LoadKeyStore(path));
+  std::filesystem::path s_Path{MakeTempPath("basic.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({ "foo": "00" })";
+  s_Ofs.close();
+  EXPECT_TRUE(LoadKeyStore(s_Path));
 
-  std::optional<std::vector<uint8_t>> opt{TryGetKeyData(static_cast<const char *>(nullptr))};
-  EXPECT_FALSE(opt.has_value());
+  std::optional<std::vector<uint8_t>> s_Opt{TryGetKeyData(static_cast<const char *>(nullptr))};
+  EXPECT_FALSE(s_Opt.has_value());
 }
 
 // ============================================================================
@@ -422,11 +464,11 @@ TEST(KeyStore, TryGetKeyDataNullConversion) {
 // @brief An empty-string key must throw @c std::invalid_argument even when the
 //        JSON file happens to contain an empty-string key.
 TEST(KeyStore, GetKeyDataEmptyArgument) {
-  std::filesystem::path path{makeTempPath("basic2.json")};
-  std::ofstream ofs(path);
-  ofs << R"({ "": "00" })";
-  ofs.close();
-  EXPECT_TRUE(LoadKeyStore(path));
+  std::filesystem::path s_Path{MakeTempPath("basic2.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({ "": "00" })";
+  s_Ofs.close();
+  EXPECT_TRUE(LoadKeyStore(s_Path));
   EXPECT_THROW((void)GetKeyData(""), std::invalid_argument);
 }
 
@@ -437,19 +479,19 @@ TEST(KeyStore, GetKeyDataEmptyArgument) {
 // @brief Verify that CountKeysAt returns correct counts and zero on error.
 TEST(KeyStore, CountKeysAtTests) {
   // Uninitialised store -> 0
-  std::filesystem::path badfile{makeTempPath("doesnotexist2.json")};
-  EXPECT_FALSE(LoadKeyStore(badfile));
+  std::filesystem::path s_BadFile{MakeTempPath("doesnotexist2.json")};
+  EXPECT_FALSE(LoadKeyStore(s_BadFile));
   EXPECT_EQ(CountKeysAt("any"), 0u);
 
   // Load a simple store with nested objects/arrays
-  std::filesystem::path path{makeTempPath("count.json")};
-  std::ofstream ofs(path);
-  ofs << R"({
+  std::filesystem::path s_Path{MakeTempPath("count.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({
       "o": { "a": "00", "b": "11" },
       "arr": [ "22", "33" ]
     })";
-  ofs.close();
-  EXPECT_TRUE(LoadKeyStore(path));
+  s_Ofs.close();
+  EXPECT_TRUE(LoadKeyStore(s_Path));
   EXPECT_EQ(CountKeysAt("o"), 2u);
   EXPECT_EQ(CountKeysAt("arr"), 2u);
   // Leaf node is a string; json.size() reports 1 for primitive values
@@ -459,24 +501,24 @@ TEST(KeyStore, CountKeysAtTests) {
 
 // @brief TryGetKeyData with zero arguments should gracefully return nullopt.
 TEST(KeyStore, TryGetKeyDataNoArgs) {
-  std::filesystem::path path{makeTempPath("basic3.json")};
-  std::ofstream ofs(path);
-  ofs << R"({ "foo": "00" })";
-  ofs.close();
-  EXPECT_TRUE(LoadKeyStore(path));
+  std::filesystem::path s_Path{MakeTempPath("basic3.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({ "foo": "00" })";
+  s_Ofs.close();
+  EXPECT_TRUE(LoadKeyStore(s_Path));
 
-  std::optional<std::vector<uint8_t>> opt{TryGetKeyData()};
-  EXPECT_FALSE(opt.has_value());
+  std::optional<std::vector<uint8_t>> s_Opt{TryGetKeyData()};
+  EXPECT_FALSE(s_Opt.has_value());
 }
 
 // @brief Passing a null @c const char* to GetKeyData should throw
 //        std::invalid_argument.
 TEST(KeyStore, GetKeyDataNullCString) {
-  std::filesystem::path path{makeTempPath("basic4.json")};
-  std::ofstream ofs(path);
-  ofs << R"({ "foo": "00" })";
-  ofs.close();
-  EXPECT_TRUE(LoadKeyStore(path));
+  std::filesystem::path s_Path{MakeTempPath("basic4.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({ "foo": "00" })";
+  s_Ofs.close();
+  EXPECT_TRUE(LoadKeyStore(s_Path));
 
   EXPECT_THROW((void)GetKeyData(static_cast<const char *>(nullptr)), std::invalid_argument);
 }
@@ -484,22 +526,22 @@ TEST(KeyStore, GetKeyDataNullCString) {
 // @brief After a successful load, a following failed reload should reset the
 //        store to the null sentinel so that previous keys disappear.
 TEST(KeyStore, ReloadFailureResetsStore) {
-  std::filesystem::path path{makeTempPath("reload.json")};
+  std::filesystem::path s_Path{MakeTempPath("reload.json")};
   {
-    std::ofstream ofs(path);
-    ofs << R"({ "first": "aa" })";
+    std::ofstream s_Ofs(s_Path);
+    s_Ofs << R"({ "first": "aa" })";
   }
-  EXPECT_TRUE(LoadKeyStore(path));
-  std::vector<uint8_t> v{GetKeyData("first")};
-  ASSERT_EQ(v.size(), 1);
-  EXPECT_EQ(v[0], 0xaa);
+  EXPECT_TRUE(LoadKeyStore(s_Path));
+  std::vector<uint8_t> s_V{GetKeyData("first")};
+  ASSERT_EQ(s_V.size(), 1);
+  EXPECT_EQ(s_V[0], 0xaa);
 
   // Overwrite with invalid content and reload
   {
-    std::ofstream ofs(path);
-    ofs << "{ invalid json";
+    std::ofstream s_Ofs(s_Path);
+    s_Ofs << "{ invalid json";
   }
-  EXPECT_FALSE(LoadKeyStore(path));
+  EXPECT_FALSE(LoadKeyStore(s_Path));
   // Original data should now be gone
   EXPECT_THROW((void)GetKeyData("first"), std::runtime_error);
   EXPECT_EQ(CountKeysAt("first"), 0u);
@@ -508,58 +550,58 @@ TEST(KeyStore, ReloadFailureResetsStore) {
 // @brief Trigger filesystem-error branches in LoadKeyStore by using a
 //        directory with no permissions.
 TEST(KeyStore, LoadKeyStoreFilesystemError) {
-  std::filesystem::path dir{makeTempPath("perm_dir")};
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directory(dir);
+  std::filesystem::path s_Dir{MakeTempPath("perm_dir")};
+  std::filesystem::remove_all(s_Dir);
+  std::filesystem::create_directory(s_Dir);
   // Remove execute/read permissions so stat calls fail
-  std::filesystem::permissions(dir, std::filesystem::perms::none);
+  std::filesystem::permissions(s_Dir, std::filesystem::perms::none);
 
   // Attempt to load a file inside the inaccessible directory; this should
   // result in a filesystem_error being caught by LoadKeyStore.
-  std::filesystem::path bad{dir / "foo.json"};
-  EXPECT_FALSE(LoadKeyStore(bad));
+  std::filesystem::path s_Bad{s_Dir / "foo.json"};
+  EXPECT_FALSE(LoadKeyStore(s_Bad));
 
   // Cleanup: restore perms and remove
-  std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
-  std::filesystem::remove_all(dir);
+  std::filesystem::permissions(s_Dir, std::filesystem::perms::owner_all);
+  std::filesystem::remove_all(s_Dir);
 }
 
 // Additional coverage tests --------------------------------------------------
 
 TEST(KeyStore, TryGetKeyDataUnknownException) {
-  std::filesystem::path path{makeTempPath("basic5.json")};
-  std::ofstream ofs(path);
-  ofs << R"({ "foo": "00" })";
-  ofs.close();
-  EXPECT_TRUE(LoadKeyStore(path));
+  std::filesystem::path s_Path{MakeTempPath("basic5.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({ "foo": "00" })";
+  s_Ofs.close();
+  EXPECT_TRUE(LoadKeyStore(s_Path));
 
-  std::optional<std::vector<uint8_t>> opt{TryGetKeyData(ThrowingOstreamable{})};
-  EXPECT_FALSE(opt.has_value());
+  std::optional<std::vector<uint8_t>> s_Opt{TryGetKeyData(ThrowingOstreamable{})};
+  EXPECT_FALSE(s_Opt.has_value());
 }
 
 // @brief Simple concurrency smoke test verifying atomic store/load.
 TEST(KeyStore, ConcurrentAccess) {
-  std::filesystem::path path{makeTempPath("concurrent.json")};
-  std::ofstream ofs(path);
-  ofs << R"({ "k": "aa" })";
-  ofs.close();
+  std::filesystem::path s_Path{MakeTempPath("concurrent.json")};
+  std::ofstream s_Ofs(s_Path);
+  s_Ofs << R"({ "k": "aa" })";
+  s_Ofs.close();
 
-  std::atomic<bool> stop{false};
-  std::thread writer([&] {
-    while (!stop.load()) {
-      (void)LoadKeyStore(path);
+  std::atomic<bool> s_Stop{false};
+  std::thread s_Writer([&] {
+    while (!s_Stop.load()) {
+      (void)LoadKeyStore(s_Path);
     } });
-  std::thread reader([&] {
-    while (!stop.load()) {
+  std::thread s_Reader([&] {
+    while (!s_Stop.load()) {
       try {
-        std::vector<uint8_t> _{GetKeyData("k")};
-        (void)_; // Suppress nodiscard
+        std::vector<uint8_t> s_Unused{GetKeyData("k")};
+        (void)s_Unused; // Suppress nodiscard
       } catch (...) {
       }
     } });
 
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  stop = true;
-  writer.join();
-  reader.join();
+  s_Stop = true;
+  s_Writer.join();
+  s_Reader.join();
 }

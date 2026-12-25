@@ -33,35 +33,49 @@
 // C
 
 // C++
-#include <algorithm>  // std::all_of, std::copy, std::find, std::max, std::transform
-#include <cctype>     // std::isxdigit
-#include <chrono>     // std::chrono::duration_cast, std::chrono::minutes, std::chrono::nanoseconds, std::chrono::seconds, std::chrono::steady_clock, std::chrono::steady_clock::time_point
-#include <cstdint>    // int64_t, uint16_t, uint32_t, uint64_t
-#include <filesystem> // std::filesystem::canonical, std::filesystem::create_directories, std::filesystem::directory_iterator, std::filesystem::exists, std::filesystem::file_size, std::filesystem::file_time_type, std::filesystem::is_directory, std::filesystem::is_regular_file, std::filesystem::last_write_time, std::filesystem::path, std::filesystem::recursive_directory_iterator, std::filesystem::relative, std::filesystem::remove, std::filesystem::remove_all
-#include <fstream>    // std::ifstream, std::ofstream
-#include <functional> // std::function
-#include <iomanip>    // std::setfill, std::setw
-#include <ios>        // std::ios::binary, std::ios::out, std::ios::trunc, std::streamsize
-#include <random>     // std::mt19937_64, std::random_device, std::uniform_int_distribution
-#include <sstream>    // std::ostringstream
-#include <string>     // std::stoull, std::string
-#include <thread>     // std::thread
-#include <vector>     // std::vector
+#include <algorithm>    // std::all_of, std::copy, std::find, std::max, std::sort, std::transform
+#include <atomic>       // std::atomic
+#include <cctype>       // std::isxdigit, std::tolower
+#include <chrono>       // std::chrono::duration_cast, std::chrono::minutes, std::chrono::nanoseconds, std::chrono::seconds, std::chrono::steady_clock::now, std::chrono::steady_clock::time_point
+#include <cstddef>      // size_t
+#include <cstdint>      // int64_t, uint16_t, uint32_t, uint64_t
+#include <exception>    // std::exception
+#include <filesystem>   // std::filesystem::canonical, std::filesystem::create_directories, std::filesystem::directory_iterator, std::filesystem::exists, std::filesystem::file_time_type, std::filesystem::file_time_type::clock::now, std::filesystem::is_directory, std::filesystem::is_regular_file, std::filesystem::last_write_time, std::filesystem::path, std::filesystem::path::iterator, std::filesystem::recursive_directory_iterator, std::filesystem::relative, std::filesystem::remove, std::filesystem::remove_all
+#include <fstream>      // std::ifstream, std::ofstream
+#include <functional>   // std::function
+#include <iomanip>      // std::setfill, std::setw
+#include <ios>          // std::hex, std::ios::binary, std::ios::out, std::ios::trunc, std::streamsize
+#include <iterator>     // std::istreambuf_iterator, std::next
+#include <memory>       // std::make_shared, std::shared_ptr
+#include <mutex>        // std::lock_guard, std::mutex
+#include <random>       // std::mt19937_64, std::random_device, std::uniform_int_distribution
+#include <sstream>      // std::ostringstream
+#include <stdexcept>    // std::invalid_argument
+#include <string>       // std::stoul, std::stoull, std::string, std::string::npos, std::to_string
+#include <string_view>  // std::string_view
+#include <system_error> // std::error_code
+#include <thread>       // std::thread
+#include <utility>      // std::move
+#include <vector>       // std::vector
 
 // Other libraries
-#include <drogon/drogon.h>     // drogon::app, drogon::HttpResponse, drogon::HttpResponsePtr, drogon::MultiPartParser
-#include <gflags/gflags.h>     // DECLARE_int32, DECLARE_string
-#include <glog/logging.h>      // LOG, VLOG
-#include <jsoncpp/json/json.h> // Json::Value
-#include <openssl/rand.h>      // RAND_bytes
+#include <drogon/HttpAppFramework.h> // drogon::app
+#include <drogon/HttpRequest.h>      // drogon::HttpRequestPtr
+#include <drogon/HttpResponse.h>     // drogon::HttpResponse::newFileResponse, drogon::HttpResponse::newHttpJsonResponse, drogon::HttpResponse::newHttpResponse, drogon::HttpResponsePtr
+#include <drogon/HttpTypes.h>        // drogon::CT_CUSTOM, drogon::k400BadRequest, drogon::k401Unauthorized, drogon::k404NotFound, drogon::k500InternalServerError, drogon::k503ServiceUnavailable
+#include <drogon/MultiPart.h>        // drogon::MultiPartParser
+#include <gflags/gflags.h>           // DECLARE_int32, DECLARE_string
+#include <glog/logging.h>            // LOG
+#include <jsoncpp/json/json.h>       // Json::arrayValue, Json::Int64, Json::Reader, Json::UInt, Json::UInt64, Json::Value
+#include <openssl/rand.h>            // RAND_bytes
 
 // This Project's
-#include "common.h"        // ExtractZipFileToDir, Hex, HexDump, IsPathSafe, PackDirToZipFile
-#include "key_store.h"     // key_store::CountKeysAt, key_store::GetKeyData, key_store::GetKeyVersionsAt
+#include "common.h"        // ExtractZipFileToDir, Hex, IsPathSafe, PackDirToZipFile
+#include "key_store.h"     // key_store::GetKeyVersionsAt
 #include "mapped_buffer.h" // MappedBuffer
-#include "pfs.h"           // pfs::pfs_format, pfs::PFS_FORMAT_64_SIGNED, pfs::pfs_header, pfs::PfsCreateImage
+#include "pfs.h"           // KEYMGR_OPEN_PSID_SIZE, pfs::pfs_format, pfs::PFS_FORMAT_32, pfs::PFS_FORMAT_32_SIGNED, pfs::PFS_FORMAT_64_SIGNED, pfs::pfs_header, pfs::PfsCreateImage, pfs::PfsEstimateImageBlocks, pfs::PfsImageLayout
 #include "save_data.h"     // save_data::BuildEncryptContextFromParams, save_data::c_MinSaveSize_, save_data::CreateSealedKey, save_data::Decrypt, save_data::Encrypt, save_data::encrypt_context, save_data::VerifyOpenPsidDigest
-#include "sealed_key.h"    // sealed_key::Decrypt
+#include "sealed_key.h"    // sealed_key::Decrypt, sealed_key::IsSealedKey, sealed_key::SealedKeyFile
 #include "sfo.h"           // sfo::AddData, sfo::BuildData, sfo::GetFormat, sfo::GetLength, sfo::GetMaxLength, sfo::GetValue, sfo::Read, sfo::SfoData, sfo::Write
 
 // Banned
@@ -160,7 +174,7 @@ void SaveDataController::AddWorkerThread(std::thread &&p_Thread) {
  * Also sweeps Drogon's upload temp directory to remove stale uploads.
  */
 void SaveDataController::CleanupExpiredJobs() {
-  const std::chrono::_V2::steady_clock::time_point s_Now{std::chrono::steady_clock::now()};
+  const std::chrono::steady_clock::time_point s_Now{std::chrono::steady_clock::now()};
   const std::chrono::minutes s_Ttl{std::chrono::minutes(FLAGS_job_ttl_minutes)};
 
   std::vector<std::string> s_ToRemove;
@@ -2311,7 +2325,7 @@ void SaveDataController::Health(const drogon::HttpRequestPtr &p_Req, std::functi
 void SaveDataController::Status(const drogon::HttpRequestPtr &p_Req, std::function<void(const drogon::HttpResponsePtr &)> &&p_Callback) {
   (void)p_Req;
 
-  const std::chrono::_V2::steady_clock::time_point s_Now{std::chrono::steady_clock::now()};
+  const std::chrono::steady_clock::time_point s_Now{std::chrono::steady_clock::now()};
   const int64_t s_UptimeSeconds{std::chrono::duration_cast<std::chrono::seconds>(s_Now - m_StartTime).count()};
 
   Json::Value s_Json;

@@ -13,7 +13,7 @@
  * Responsibilities:
  *     - Hex formatting (Hex template)
  *     - String inspection (IsEmptyString, EndsWith)
- *     - File I/O (WriteFile, CheckMagic)
+ *     - File I/O (WriteFile, WritePreparedFile, CheckMagic)
  *     - ZIP archive operations
  *     - Semantic versioning (SemanticVersion)
  *     - OS-portable path constants
@@ -27,15 +27,17 @@
 #ifndef COMMON_H_
 #define COMMON_H_
 
-#include <algorithm>  // std::min
-#include <cstddef>    // size_t
-#include <cstdint>    // int64_t, uint32_t, uint64_t
-#include <filesystem> // std::filesystem::path
-#include <iomanip>    // std::setfill, std::setw
-#include <ios>        // std::hex, std::uppercase
-#include <sstream>    // std::stringstream
-#include <string>     // std::string
-#include <vector>     // std::vector
+#include <algorithm>   // std::min
+#include <cstddef>     // size_t
+#include <cstdint>     // int64_t, uint32_t, uint64_t
+#include <filesystem>  // std::filesystem::path
+#include <functional>  // std::function
+#include <iomanip>     // std::setfill, std::setw
+#include <ios>         // std::hex, std::uppercase
+#include <sstream>     // std::stringstream
+#include <string>      // std::string
+#include <string_view> // std::string_view
+#include <vector>      // std::vector
 
 // ============================================================================
 // Platform constants
@@ -87,7 +89,7 @@ const char c_ZipMagic_[0x4]{'\x50', '\x4B', '\x03', '\x04'}; // Flawfinder: igno
 const char c_ZipEmptyMagic_[0x4]{'\x50', '\x4B', '\x05', '\x06'}; // Flawfinder: ignore - Fixed-size magic constant, buffer overflow not possible
 
 /*
- * @brief Spanned / split ZIP archive magic (PK\x07\x08).
+ * @brief Spanned/split ZIP archive magic (PK\x07\x08).
  */
 const char c_ZipSpannedMagic_[0x4]{'\x50', '\x4B', '\x07', '\x08'}; // Flawfinder: ignore - Fixed-size magic constant, buffer overflow not possible
 
@@ -185,38 +187,59 @@ struct SemanticVersion {
    * malformed version string should not crash; it simply compares as the
    * lowest possible version.
    */
-  explicit SemanticVersion(const std::string &versionStr) : major(0), minor(0), patch(0) {
-    char dot;
-    std::stringstream ss(versionStr);
-    ss >> major >> dot >> minor >> dot >> patch;
+  explicit SemanticVersion(const std::string &p_VersionStr) : major(0), minor(0), patch(0) {
+    char s_Dot;
+    std::stringstream s_StringStream(p_VersionStr);
+    s_StringStream >> major >> s_Dot >> minor >> s_Dot >> patch;
   }
 
   /** @brief Lexicographic less-than comparison (major, then minor, then patch). */
-  bool operator<(const SemanticVersion &other) const {
-    if (major != other.major) {
-      return major < other.major;
+  bool operator<(const SemanticVersion &p_Other) const {
+    if (major != p_Other.major) {
+      return major < p_Other.major;
     }
-    if (minor != other.minor) {
-      return minor < other.minor;
+    if (minor != p_Other.minor) {
+      return minor < p_Other.minor;
     }
 
-    return patch < other.patch;
+    return patch < p_Other.patch;
   }
 
   /** @brief Exact equality comparison of all three components. */
-  bool operator==(const SemanticVersion &other) const {
-    return major == other.major && minor == other.minor && patch == other.patch;
+  bool operator==(const SemanticVersion &p_Other) const {
+    return major == p_Other.major && minor == p_Other.minor && patch == p_Other.patch;
   }
 
   /** @brief Lexicographic greater-than comparison (delegates to operator<). */
-  bool operator>(const SemanticVersion &other) const {
-    return other < *this;
+  bool operator>(const SemanticVersion &p_Other) const {
+    return p_Other < *this;
   }
 };
 
 // ============================================================================
 // File and buffer utilities (implemented in common.cc)
 // ============================================================================
+
+/*
+ * @brief Returns true if a read-only input buffer overlaps a vector's storage.
+ *
+ * Overlap detection is done with a simple range check:
+ *   [in, in + inLen) ∩ [out.data(), out.data() + out.size()) ≠ ∅
+ *
+ * Called both *before* the vector is modified (catching the case where the
+ * caller passed a pointer into the vector's existing storage) and *after*
+ * resizing (catching the rare case where the allocator hands back a block that
+ * overlaps the input).
+ *
+ * @param p_In
+ *     Pointer to the read-only input buffer.
+ * @param p_InLen
+ *     Length of the input buffer in bytes.
+ * @param p_Out
+ *     The output vector whose backing storage is tested.
+ * @return true if the ranges overlap.
+ */
+bool BuffersOverlap(const unsigned char *p_In, size_t p_InLen, const std::vector<unsigned char> &p_Out);
 
 /*
  * @brief Compares the first @p p_MagicLen bytes of @p p_Input against @p
@@ -266,15 +289,15 @@ bool CheckMagicFile(const std::filesystem::path &p_FilePath, const char *p_Magic
  * Used throughout the project to reject blank path arguments and optional
  * string parameters before doing any real work.
  */
-bool IsEmptyString(const std::string &p_InputString);
+bool IsEmptyString(std::string_view p_InputString) noexcept;
 
 /*
  * @brief Returns true if @p p_Input ends with the substring @p p_Match.
  *
  * An empty @p p_Match is treated as a trivially successful match (every string
- * "ends with" the empty string).
+ * "ends with" an empty string).
  */
-bool EndsWith(const std::string &p_Input, const std::string &p_Match);
+bool EndsWith(std::string_view p_Input, std::string_view p_Match) noexcept;
 
 /*
  * @brief Writes @p p_InputLen bytes from @p p_Input to the file at @p
@@ -297,7 +320,57 @@ bool EndsWith(const std::string &p_Input, const std::string &p_Match);
  *     only used by ExtractZipMemoryToDir() for incremental chunk writes.
  * @return true on success, false on I/O error.
  */
-bool WriteFile(const unsigned char *p_Input, size_t p_InputLen, const std::string &p_OutputPath, int64_t p_Offset = 0);
+bool WriteFile(const unsigned char *p_Input, size_t p_InputLen, const std::filesystem::path &p_OutputPath, int64_t p_Offset = 0);
+
+/*
+ * @brief Streams a sized image to @p p_Path through prepare/writeAt callbacks.
+ *
+ * Parent directories are created automatically. @p p_Export is called with a
+ * prepare callback that truncates @p p_Path and resizes it to the requested
+ * byte count (gap and trailing bytes read back as zeros) and a writeAt
+ * callback that patches bytes at an offset without truncating. Zero-length
+ * writes are no-ops. A failed export removes the partial file.
+ *
+ * @param p_Path
+ *     Destination file path.
+ * @param p_Export
+ *     Callback receiving (prepare, writeAt). Must return false on failure.
+ * @return true on success.
+ */
+bool WritePreparedFile(const std::filesystem::path &p_Path, const std::function<bool(const std::function<bool(size_t p_OutputSize)> &p_Prepare, const std::function<bool(uint64_t p_Offset, const unsigned char *p_Data, size_t p_Len)> &p_WriteAt)> &p_Export);
+
+/*
+ * @brief Read-only memory mapping of a file (RAII).
+ *
+ * Maps the whole file read-only on Open() and unmaps on Close()/destruction.
+ * The mapped pages are backed by the file itself (evictable, shared with the
+ * page cache), so walking a very large image this way does not keep it
+ * resident in RAM the way a std::vector copy does. Cross-platform: uses
+ * mmap on POSIX and MapViewOfFile on Windows.
+ *
+ * Non-copyable; the mapping is owned by this instance.
+ */
+class MappedFile {
+public:
+  bool Open(const std::string &p_Path);
+  void Close();
+  const unsigned char *Data() const;
+  size_t Size() const;
+
+  MappedFile() = default;
+  ~MappedFile();
+
+  MappedFile(const MappedFile &) = delete;
+  MappedFile &operator=(const MappedFile &) = delete;
+
+private:
+  const unsigned char *m_Data{nullptr};
+  size_t m_Size{0};
+#ifdef _WIN32
+  void *m_FileHandle{nullptr}; // HANDLE — stored as void* to avoid pulling <windows.h> into the header
+  void *m_MapHandle{nullptr};  // HANDLE
+#endif
+};
 
 /*
  * @brief Returns true if @p filename is safe to use as a relative filesystem
@@ -310,11 +383,11 @@ bool WriteFile(const unsigned char *p_Input, size_t p_InputLen, const std::strin
  * "/..", and interior "/../" segments without falsely rejecting filenames that
  * merely contain two adjacent dots (e.g. "safe..name").
  *
- * @param filename
+ * @param p_Filename
  *     The filename or relative path to inspect.
  * @return true if the filename passes all lightweight sanity checks.
  */
-bool IsPathSafe(const std::string &filename);
+bool IsPathSafe(const std::string &p_Filename);
 
 /*
  * @brief Sanitizes a raw ZIP entry name into a safe relative path.
@@ -328,13 +401,13 @@ bool IsPathSafe(const std::string &filename);
  * and the canonical-path containment check performed in
  * ExtractZipMemoryToDir().
  *
- * @param name
+ * @param p_Name
  *     The raw ZIP entry name as stored in the archive.
  * @return A cleaned relative path suitable for appending to an output
  *         directory. Returns an empty string if no valid components remain
  *         (e.g. the entry was only "..").
  */
-std::string SanitizeZipEntryName(const std::string &name);
+std::string SanitizeZipEntryName(const std::string &p_Name);
 
 /*
  * @brief Extracts a ZIP archive held in memory to a directory on disk.
@@ -350,7 +423,7 @@ std::string SanitizeZipEntryName(const std::string &name);
  *     Filesystem directory to extract into.
  * @return true on success, false on I/O or ZIP parsing error.
  */
-bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, const std::string &p_OutputPath);
+bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, const std::filesystem::path &p_OutputPath);
 
 /*
  * @brief Extracts a ZIP archive on disk to a directory.
@@ -426,6 +499,6 @@ uint32_t RoundUp(uint32_t p_NumToRound, uint32_t p_Multiple);
  *     messages).
  * @return The formatted hex-dump string (may be multi-line).
  */
-std::string HexDump(const void *p_Pointer, size_t p_Len, const std::string &p_Prefix = "");
+std::string HexDump(const void *p_Pointer, size_t p_Len, std::string_view p_Prefix = {});
 
 #endif // COMMON_H_

@@ -7,19 +7,21 @@
  *
  * Description:
  *     Provides the mechanism by which all cryptographic key material enters
- *     the application. Keys are stored in a flat JSON file (keys.json) as hex-
- *     encoded strings organised by category and path. At startup the file is
- *     parsed once, and individual keys are retrieved at decrypt/encrypt time
- *     via a variadic-template path lookup. Thread safety is achieved through
+ *     the application. Keys are stored as hex-encoded strings organised by
+ *     category and path. The CLI loads them from a JSON file (`keys.json`);
+ *     the GUI decrypts an OS-config vault into memory and publishes the same
+ *     JSON via LoadKeyStoreFromBuffer. At startup the document is parsed
+ *     once, and individual keys are retrieved at decrypt/encrypt time via a
+ *     variadic-template path lookup. Thread safety is achieved through
  *     atomic shared_ptr operations, allowing lock-free concurrent reads.
  *
  * Responsibilities:
- *     - Loading and validating key-store JSON files
+ *     - Loading and validating key-store JSON (file or in-memory buffer)
  *     - Variadic template key-path lookup (GetKeyData)
  *     - Hex-string-to-bytes conversion (HexStringToBytes)
  *
  * Notes:
- *     Key-store file size is capped at 1 MB (c_MaxKeystoreSize_). Lookup
+ *     Key-store file size is capped at 1 MB (c_MaxKeyStoreSize_). Lookup
  *     templates are defined inline in this header so that every translation
  *     unit can instantiate them without link-time resolution.
  */
@@ -28,23 +30,24 @@
 #define KEY_STORE_H_
 
 #include <algorithm>    // std::sort
-#include <charconv>     // std::from_chars, std::from_chars_result
+#include <charconv>     // __cpp_lib_to_chars, std::from_chars, std::from_chars_result
 #include <cstddef>      // size_t
 #include <cstdint>      // uint16_t, uint32_t, uintmax_t
+#include <exception>    // std::exception
 #include <filesystem>   // std::filesystem::path
 #include <ios>          // std::hex
 #include <limits>       // std::numeric_limits
-#include <memory>       // std::atomic_load, std::atomic_store, std::make_shared, std::shared_ptr
-#include <mutex>        // std::lock_guard, std::mutex
+#include <memory>       // std::atomic_load, std::shared_ptr
+#include <mutex>        // std::mutex
 #include <optional>     // std::nullopt, std::optional
 #include <ostream>      // std::ostream
 #include <sstream>      // std::istringstream, std::ostringstream, std::stringstream
 #include <stdexcept>    // std::invalid_argument, std::out_of_range, std::runtime_error
-#include <string>       // std::string, std::to_string
+#include <string>       // std::string, std::string::size_type, std::to_string
 #include <string_view>  // std::string_view
 #include <system_error> // std::errc
-#include <type_traits>  // std::decay_t, std::declval, std::enable_if, std::is_arithmetic, std::is_integral, std::is_same, std::void_t
-#include <utility>      // std::forward
+#include <type_traits>  // std::decay_t, std::enable_if, std::enable_if_t, std::false_type, std::is_arithmetic, std::is_integral, std::is_signed, std::make_unsigned, std::true_type, std::void_t
+#include <utility>      // std::declval, std::forward, std::pair
 #include <vector>       // std::vector
 
 #include <glog/logging.h> // LOG
@@ -63,29 +66,32 @@ namespace key_store {
  * Rejecting anything larger is a simple safety net against accidentally
  * pointing the loader at a large binary file by mistake.
  */
-constexpr uintmax_t c_MaxKeystoreSize_{1024ULL * 1024ULL};
+constexpr uintmax_t c_MaxKeyStoreSize_{1024ULL * 1024ULL};
 
 /*
  * @brief Shared pointer to the loaded key-store JSON object.
  *
- * Published via `std::atomic_store` in `LoadKeyStore()` and consumed via
- * `std::atomic_load` in `GetKeyData()`. This enables lock-free concurrent
- * reads from multiple reader threads while writes (key reloads) remain
- * serialised by @ref m_KeyStoreLoadMutex.
+ * Published via `std::atomic_store` in `LoadKeyStore()` /
+ * `LoadKeyStoreFromBuffer()` and consumed via `std::atomic_load` in
+ * `GetKeyData()`. This enables lock-free concurrent reads from multiple
+ * reader threads while writes (key reloads) remain serialised by
+ * @ref g_KeyStoreLoadMutex.
  *
- * The pointer starts as `nullptr`; calling any lookup function before
- * `LoadKeyStore()` will throw `std::runtime_error`.
+ * The pointer starts as a JSON `null` sentinel; calling any lookup function
+ * before `LoadKeyStore()`/`LoadKeyStoreFromBuffer()` will throw
+ * `std::runtime_error`.
  */
-extern std::shared_ptr<nlohmann::json> m_KeyStore;
+extern std::shared_ptr<nlohmann::json> g_KeyStore;
 
 /*
- * @brief Mutex that serialises `LoadKeyStore()` calls.
+ * @brief Mutex that serialises `LoadKeyStore()`/`LoadKeyStoreFromBuffer()`
+ *        calls.
  *
- * Only write operations (i.e. loading / reloading the JSON file) acquire this
- * mutex. Read operations are lock-free because they go through
+ * Only write operations (i.e. loading/reloading the JSON document) acquire
+ * this mutex. Read operations are lock-free because they go through
  * `std::atomic_load` on the `shared_ptr`.
  */
-extern std::mutex m_KeyStoreLoadMutex;
+extern std::mutex g_KeyStoreLoadMutex;
 
 // ============================================================================
 // Loading
@@ -97,20 +103,46 @@ extern std::mutex m_KeyStoreLoadMutex;
  * Performs the following validation sequence before accepting the file:
  *   1. Path must not be empty.
  *   2. File must exist.
- *   3. Path must point to a regular file (not a directory / symlink).
- *   4. File size must be > 0 and <= c_MaxKeystoreSize_.
+ *   3. Path must point to a regular file (not a directory/symlink).
+ *   4. File size must be > 0 and <= c_MaxKeyStoreSize_.
  *   5. File must be readable by the current process.
  *   6. Content must parse as valid JSON.
  *
- * On success, the parsed JSON object is published to @ref m_KeyStore via
+ * On success, the parsed JSON object is published to @ref g_KeyStore via
  * `std::atomic_store` and becomes immediately visible to all reader threads.
  *
  * @param p_Path  Filesystem path to the JSON key file (typically `keys.json`).
  * @return true if the key store was loaded and parsed successfully.
  *
- * @note Thread-safe: concurrent calls are serialised by @ref m_KeyStoreLoadMutex.
+ * @note Thread-safe: concurrent calls are serialised by @ref g_KeyStoreLoadMutex.
  */
 [[nodiscard]] bool LoadKeyStore(const std::filesystem::path &p_Path) noexcept;
+
+/*
+ * @brief Loads the key store from a JSON document already in memory.
+ *
+ * Applies the same parse and root-type rules as LoadKeyStore() (non-empty,
+ * <= c_MaxKeyStoreSize_, valid JSON object) without reading a file. Used by
+ * the GUI after decrypting the on-disk vault so plaintext keys never need to
+ * sit on the filesystem.
+ *
+ * On any failure the store is reset to a JSON `null` sentinel.
+ *
+ * @param p_Data  Pointer to the JSON bytes.
+ * @param p_Len   Length of @p p_Data in bytes.
+ * @return true if the buffer was parsed and published successfully.
+ *
+ * @note Thread-safe: concurrent calls are serialised by @ref g_KeyStoreLoadMutex.
+ */
+[[nodiscard]] bool LoadKeyStoreFromBuffer(const unsigned char *p_Data, size_t p_Len) noexcept;
+
+/*
+ * @brief Returns true if a non-null key store has been published.
+ *
+ * False before the first successful load and after any failed reload that
+ * reset the store to the null sentinel.
+ */
+[[nodiscard]] bool IsKeyStoreLoaded() noexcept;
 
 // ============================================================================
 // Utility helpers (key_store_utils namespace)
@@ -140,7 +172,7 @@ namespace key_store_utils {
 /*
  * @brief Appends a `\uXXXX` Unicode escape sequence for @p p_Char.
  *
- * Used when building escaped JSON key strings for diagnostic / error messages;
+ * Used when building escaped JSON key strings for diagnostic/error messages;
  * control characters and DEL are escaped so that log output remains readable.
  *
  * @param p_Char    Character to escape.
@@ -154,6 +186,44 @@ inline void AppendUnicodeEscape(char p_Char, std::string &p_Output) noexcept {
   p_Output += s_HexDigits[((s_ByteValue >> 8) & 0xF)];
   p_Output += s_HexDigits[((s_ByteValue >> 4) & 0xF)];
   p_Output += s_HexDigits[s_ByteValue & 0xF];
+}
+
+/*
+ * @brief Builds an escaped copy of @p p_Key for safe inclusion in log/error
+ *        messages.
+ *
+ * Control characters and backslashes are escaped so that the resulting path
+ * string never breaks JSON or terminal formatting.
+ */
+inline std::string EscapeJsonKey(const std::string &p_Key) {
+  std::string s_Escaped;
+  s_Escaped.reserve(p_Key.length() * 6); // Worst case: every char -> \uXXXX
+  for (char s_Char : p_Key) {
+    switch (s_Char) {
+    case '\\':
+      s_Escaped += "\\\\";
+      break;
+    case '"':
+      s_Escaped += "\\\"";
+      break;
+    case '\n':
+      s_Escaped += "\\n";
+      break;
+    case '\r':
+      s_Escaped += "\\r";
+      break;
+    case '\t':
+      s_Escaped += "\\t";
+      break;
+    default:
+      if (static_cast<unsigned char>(s_Char) < 0x20 || s_Char == 0x7F) {
+        AppendUnicodeEscape(s_Char, s_Escaped);
+      } else {
+        s_Escaped += s_Char;
+      }
+    }
+  }
+  return s_Escaped;
 }
 
 /*
@@ -195,9 +265,10 @@ inline std::vector<unsigned char> HexStringToBytes(const std::string &p_HexKeySt
 
   std::vector<unsigned char> s_Bytes;
   s_Bytes.reserve(p_HexKeyString.length() / 2);
+  const std::string_view s_HexKeyView{p_HexKeyString};
   for (std::string::size_type i{0}; i < p_HexKeyString.length(); i += 2) {
     unsigned int s_HexByte{0};
-    std::string_view s_BytePair(p_HexKeyString.data() + i, 2);
+    const std::string_view s_BytePair{s_HexKeyView.substr(i, 2)};
 
     // Prefer std::from_chars when the standard library supports base-16. Some
     // C++17 implementations (notably older libstdc++) advertise <charconv> but
@@ -299,11 +370,37 @@ template <size_t N>
  *
  * @tparam T  Arithmetic type (deduced).
  * @param  p_Value  Value to stringify.
- * @return `std::to_string(p_Value)`.
+ * @return `std::to_string(p_Value)`; extended-width integers (e.g. `unsigned
+ *         __int128`, where `std::to_string` has no usable overload) are
+ *         converted to decimal manually.
  */
 template <typename T>
 [[nodiscard]] inline typename std::enable_if<std::is_arithmetic<T>::value, std::string>::type ToJsonKeyStringImpl(const T &p_Value) {
-  return std::to_string(p_Value);
+  if constexpr (std::is_integral<T>::value && sizeof(T) > sizeof(unsigned long long)) {
+    // Extended-width integers (e.g. unsigned __int128): std::to_string has no
+    // overload for them and the standard overload set makes the call ambiguous
+    // under libc++ (macOS), so convert to decimal manually
+    using U = typename std::make_unsigned<T>::type;
+    U s_Remaining{static_cast<U>(p_Value)};
+    bool s_Negative{false};
+    if constexpr (std::is_signed<T>::value) {
+      if (p_Value < 0) {
+        s_Negative = true;
+        s_Remaining = U{0} - s_Remaining; // Unsigned wraparound yields the magnitude, correct even for the minimum value
+      }
+    }
+    std::string s_Result;
+    do {
+      s_Result.insert(s_Result.begin(), static_cast<char>('0' + s_Remaining % 10));
+      s_Remaining /= 10;
+    } while (s_Remaining != 0);
+    if (s_Negative) {
+      s_Result.insert(s_Result.begin(), '-');
+    }
+    return s_Result;
+  } else {
+    return std::to_string(p_Value);
+  }
 }
 
 /*
@@ -355,7 +452,7 @@ inline std::enable_if_t<!std::is_arithmetic<T>::value && !is_ostreamable<T>::val
 } // namespace key_store_utils
 
 // ============================================================================
-// Key lookup - GetKeyData / TryGetKeyData
+// Key lookup - GetKeyData/TryGetKeyData
 // ============================================================================
 
 /*
@@ -378,13 +475,13 @@ inline std::enable_if_t<!std::is_arithmetic<T>::value && !is_ostreamable<T>::val
  * like array indices but are actually object members.
  *
  * @tparam Args  Pack of key-path argument types (strings, integers, etc.).
- * @param  p_Args  One or more keys / indices describing the path into the JSON
+ * @param  p_Args  One or more keys/indices describing the path into the JSON
  *                 tree.
  * @return Raw byte vector decoded from the hex string at the leaf.
  *
  * @throws std::invalid_argument   No arguments, empty key, or hex decode
  *                                 error.
- * @throws std::out_of_range       Key / index does not exist in the JSON tree.
+ * @throws std::out_of_range       Key/index does not exist in the JSON tree.
  * @throws std::runtime_error      Key store not initialised, JSON type
  *                                 mismatch, or null leaf.
  */
@@ -396,18 +493,32 @@ template <typename... Args>
 
   // Lock-free read: atomically load the shared_ptr so that concurrent readers
   // never observe a partially-written pointer during a reload.
-  std::shared_ptr<nlohmann::json> s_KeyStore{std::atomic_load(&key_store::m_KeyStore)};
+  std::shared_ptr<nlohmann::json> s_KeyStore{std::atomic_load(&key_store::g_KeyStore)};
   if (!s_KeyStore || s_KeyStore->is_null()) {
-    throw std::runtime_error("m_KeyStore is not initialized. Call LoadKeyStore() first.");
+    throw std::runtime_error("g_KeyStore is not initialized. Call LoadKeyStore() first.");
   }
 
   const nlohmann::json *s_CurrentNode{s_KeyStore.get()};
-  std::string s_CurrentPathForErrorMsg{"m_KeyStore"};
+
+  // The bracketed path used in exception messages is recorded as raw segments
+  // and only formatted (with JSON escaping applied to key segments) when an
+  // exception is actually thrown, so the success path performs no string work
+  std::vector<std::pair<bool, std::string>> s_PathSegments; // {is array index, raw segment text}
+  const auto s_BuildPathForErrorMsg{[&s_PathSegments]() {
+    std::string s_Path{"g_KeyStore"};
+    for (const std::pair<bool, std::string> &l_Segment : s_PathSegments) {
+      if (l_Segment.first) {
+        s_Path += "[" + l_Segment.second + "]";
+      } else {
+        s_Path += "[\"" + key_store_utils::EscapeJsonKey(l_Segment.second) + "\"]";
+      }
+    }
+    return s_Path; }};
 
   try {
     // Fold expression: processes each argument in order, descending one level
     // of the JSON tree with every step.
-    auto s_Update = [&](auto &&p_Arg) {
+    auto s_Update{[&](auto &&p_Arg) {
       using ArgT = std::decay_t<decltype(p_Arg)>;
 
       // --- Integer argument -> try array index first, fall back to object key ---
@@ -416,32 +527,32 @@ template <typename... Args>
           if constexpr (std::is_signed<ArgT>::value) {
             if (p_Arg < 0) {
               std::ostringstream s_OutputStringStream;
-              s_OutputStringStream << "Negative array index at JSON path: " << s_CurrentPathForErrorMsg;
+              s_OutputStringStream << "Negative array index at JSON path: " << s_BuildPathForErrorMsg();
               throw std::invalid_argument(s_OutputStringStream.str());
             }
             // Guard against the (theoretical) case where the signed value
             // exceeds the range of size_t after the sign check above.
             if (static_cast<typename std::make_unsigned<ArgT>::type>(p_Arg) > std::numeric_limits<size_t>::max()) {
               std::ostringstream s_OutputStringStream;
-              s_OutputStringStream << "Array index too large at JSON path: " << s_CurrentPathForErrorMsg;
+              s_OutputStringStream << "Array index too large at JSON path: " << s_BuildPathForErrorMsg();
               throw std::out_of_range(s_OutputStringStream.str());
             }
             const size_t s_Index{static_cast<size_t>(p_Arg)};
             s_CurrentNode = &s_CurrentNode->at(s_Index);
-            s_CurrentPathForErrorMsg += "[" + std::to_string(s_Index) + "]";
+            s_PathSegments.push_back({true, std::to_string(s_Index)});
             return;
           } else {
             // For unsigned types wider than size_t, check for overflow.
             if constexpr (sizeof(ArgT) > sizeof(size_t)) {
               if (p_Arg > std::numeric_limits<size_t>::max()) {
                 std::ostringstream s_OutputStringStream;
-                s_OutputStringStream << "Array index too large at JSON path: " << s_CurrentPathForErrorMsg;
+                s_OutputStringStream << "Array index too large at JSON path: " << s_BuildPathForErrorMsg();
                 throw std::out_of_range(s_OutputStringStream.str());
               }
             }
             const size_t s_Index{static_cast<size_t>(p_Arg)};
             s_CurrentNode = &s_CurrentNode->at(s_Index);
-            s_CurrentPathForErrorMsg += "[" + std::to_string(s_Index) + "]";
+            s_PathSegments.push_back({true, std::to_string(s_Index)});
             return;
           }
         }
@@ -449,68 +560,37 @@ template <typename... Args>
         // path below so that the integer is stringified (e.g. 0 -> "0").
       }
 
-      // --- String / stringifiable argument -> object-key lookup -------------
+      // --- String/stringifiable argument -> object-key lookup -------------
       std::string s_JsonKey;
       try {
         s_JsonKey = key_store_utils::ToJsonKeyStringImpl(std::forward<decltype(p_Arg)>(p_Arg));
       } catch (const std::exception &e) {
         std::ostringstream s_OutputStringStream;
-        s_OutputStringStream << "Failed to convert key path argument to string at JSON path: " << s_CurrentPathForErrorMsg << ". Error: " << e.what();
+        s_OutputStringStream << "Failed to convert key path argument to string at JSON path: " << s_BuildPathForErrorMsg() << ". Error: " << e.what();
         throw std::invalid_argument(s_OutputStringStream.str());
       }
       if (s_JsonKey.empty()) {
         std::ostringstream s_OutputStringStream;
-        s_OutputStringStream << "Empty key encountered at JSON path: " << s_CurrentPathForErrorMsg;
+        s_OutputStringStream << "Empty key encountered at JSON path: " << s_BuildPathForErrorMsg();
         throw std::invalid_argument(s_OutputStringStream.str());
       }
 
-      // Build an escaped copy of the key for safe inclusion in log / error
-      // messages. Control characters and backslashes are escaped so that the
-      // path string never breaks JSON or terminal formatting.
-      std::string s_EscapedJsonKey;
-      s_EscapedJsonKey.reserve(s_JsonKey.length() * 6); // Worst case: every char -> \uXXXX
-      for (char s_Char : s_JsonKey) {
-        switch (s_Char) {
-          case '\\':
-            s_EscapedJsonKey += "\\\\";
-            break;
-          case '"':
-            s_EscapedJsonKey += "\\\"";
-            break;
-          case '\n':
-            s_EscapedJsonKey += "\\n";
-            break;
-          case '\r':
-            s_EscapedJsonKey += "\\r";
-            break;
-          case '\t':
-            s_EscapedJsonKey += "\\t";
-            break;
-          default:
-            if (static_cast<unsigned char>(s_Char) < 0x20 || s_Char == 0x7F) {
-              key_store_utils::AppendUnicodeEscape(s_Char, s_EscapedJsonKey);
-            } else {
-              s_EscapedJsonKey += s_Char;
-            }
-        }
-      }
-
       s_CurrentNode = &s_CurrentNode->at(s_JsonKey);
-      s_CurrentPathForErrorMsg += "[\"" + s_EscapedJsonKey + "\"]";
+      s_PathSegments.push_back({false, s_JsonKey});
 
       if (s_CurrentNode->is_null()) {
         std::ostringstream s_OutputStringStream;
-        s_OutputStringStream << "Encountered null value at JSON path: " << s_CurrentPathForErrorMsg;
+        s_OutputStringStream << "Encountered null value at JSON path: " << s_BuildPathForErrorMsg();
         throw std::runtime_error(s_OutputStringStream.str());
-      } };
+      } }};
     (s_Update(std::forward<Args>(p_Args)), ...);
   } catch (const nlohmann::json::out_of_range &e) {
     std::ostringstream s_OutputStringStream;
-    s_OutputStringStream << "Key path not found: " << s_CurrentPathForErrorMsg << ". JSON out_of_range: " << e.what();
+    s_OutputStringStream << "Key path not found: " << s_BuildPathForErrorMsg() << ". JSON out_of_range: " << e.what();
     throw std::out_of_range(s_OutputStringStream.str());
   } catch (const nlohmann::json::type_error &e) {
     std::ostringstream s_OutputStringStream;
-    s_OutputStringStream << "Type error while traversing key path: " << s_CurrentPathForErrorMsg << ". JSON type_error: " << e.what();
+    s_OutputStringStream << "Type error while traversing key path: " << s_BuildPathForErrorMsg() << ". JSON type_error: " << e.what();
     throw std::runtime_error(s_OutputStringStream.str());
   }
 
@@ -520,7 +600,7 @@ template <typename... Args>
     s_KeyString = s_CurrentNode->get<std::string>();
   } catch (const nlohmann::json::type_error &e) {
     std::ostringstream s_OutputStringStream;
-    s_OutputStringStream << "Final node at path " << s_CurrentPathForErrorMsg << " is not a string. JSON type_error: " << e.what();
+    s_OutputStringStream << "Final node at path " << s_BuildPathForErrorMsg() << " is not a string. JSON type_error: " << e.what();
     throw std::runtime_error(s_OutputStringStream.str());
   }
 
@@ -528,7 +608,7 @@ template <typename... Args>
     return key_store_utils::HexStringToBytes(s_KeyString);
   } catch (const std::invalid_argument &e) {
     std::ostringstream s_OutputStringStream;
-    s_OutputStringStream << "Invalid hex string at path " << s_CurrentPathForErrorMsg << ": " << e.what();
+    s_OutputStringStream << "Invalid hex string at path " << s_BuildPathForErrorMsg() << ": " << e.what();
     throw std::invalid_argument(s_OutputStringStream.str());
   }
 }
@@ -538,8 +618,8 @@ template <typename... Args>
  *        error instead of propagating an exception.
  *
  * This wrapper exists for call sites that want to probe for a key's existence
- * without requiring a try / catch. On failure the exception message is logged
- * t ERROR level along with the reconstructed key path.
+ * without requiring a try/catch. On failure the exception message is logged
+ * at ERROR level along with the reconstructed key path.
  *
  * @tparam Args  Pack of key-path argument types.
  * @param  p_Args  Key path arguments (forwarded to GetKeyData).
@@ -548,26 +628,26 @@ template <typename... Args>
 template <typename... Args>
 [[nodiscard]] inline std::optional<std::vector<unsigned char>> TryGetKeyData(Args &&...p_Args) noexcept {
   // Build the key-path string lazily (only materialised on error).
-  auto s_BuildKeyPathString = [&]() -> std::string {
-    constexpr std::string_view c_Separator{" -> "};
+  auto s_BuildKeyPathString{[&]() -> std::string {
+    constexpr std::string_view c_Separator_{" -> "};
     std::ostringstream s_KeyPathStream;
     s_KeyPathStream << "Key path: ";
 
-    auto s_BuildKeyPath = [&](auto &&p_Arg) {
+    auto s_BuildKeyPath{[&](auto &&p_Arg) {
       try {
-        s_KeyPathStream << key_store_utils::ToJsonKeyStringImpl(std::forward<decltype(p_Arg)>(p_Arg)) << c_Separator;
+        s_KeyPathStream << key_store_utils::ToJsonKeyStringImpl(std::forward<decltype(p_Arg)>(p_Arg)) << c_Separator_;
       } catch (...) {
-        s_KeyPathStream << "<unconvertible>" << c_Separator;
+        s_KeyPathStream << "<unconvertible>" << c_Separator_;
       }
-    };
+    }};
     (s_BuildKeyPath(std::forward<Args>(p_Args)), ...);
     std::string s_KeyPathStr{s_KeyPathStream.str()};
 
     // Strip the trailing separator for cleaner log output.
-    if (sizeof...(p_Args) > 0 && s_KeyPathStr.size() >= c_Separator.size()) {
-      s_KeyPathStr.erase(s_KeyPathStr.size() - c_Separator.size());
+    if (sizeof...(p_Args) > 0 && s_KeyPathStr.size() >= c_Separator_.size()) {
+      s_KeyPathStr.erase(s_KeyPathStr.size() - c_Separator_.size());
     }
-    return s_KeyPathStr; };
+    return s_KeyPathStr; }};
 
   try {
     return GetKeyData(std::forward<Args>(p_Args)...);
@@ -581,7 +661,7 @@ template <typename... Args>
 }
 
 /*
- * @brief Returns the number of keys / elements in the JSON node at the given
+ * @brief Returns the number of keys/elements in the JSON node at the given
           path.
  *
  * Traverses the key store following the supplied path arguments (identical
@@ -601,15 +681,15 @@ template <typename... Args>
  */
 template <typename... Args>
 [[nodiscard]] inline size_t CountKeysAt(Args &&...p_Args) noexcept {
-  std::shared_ptr<nlohmann::json> s_KeyStore{std::atomic_load(&key_store::m_KeyStore)};
+  std::shared_ptr<nlohmann::json> s_KeyStore{std::atomic_load(&key_store::g_KeyStore)};
   if (!s_KeyStore || s_KeyStore->is_null()) {
     return 0;
   }
   const nlohmann::json *s_CurrentNode{s_KeyStore.get()};
   try {
-    auto s_Update = [&](auto &&p_Arg) {
+    auto s_Update{[&](auto &&p_Arg) {
       const std::string s_Key{key_store_utils::ToJsonKeyStringImpl(std::forward<decltype(p_Arg)>(p_Arg))};
-      s_CurrentNode = &s_CurrentNode->at(s_Key); };
+      s_CurrentNode = &s_CurrentNode->at(s_Key); }};
     (s_Update(std::forward<Args>(p_Args)), ...);
     return s_CurrentNode->size();
   } catch (...) {
@@ -634,9 +714,9 @@ template <typename... Args>
  *
  * Typical uses:
  *   - Which SD content-key versions are configured?
- *       `GetKeyVersionsAt("SAVE_DATA", "CONTENT_KEY")`  → e.g. {1, 4, 5}
+ *       `GetKeyVersionsAt("SAVE_DATA", "CONTENT_KEY")`  -> e.g. {1, 4, 5}
  *   - Which sealed-key ENC versions are available?
- *       `GetKeyVersionsAt("SEALED_KEY", "KEY_ENC_KEY")` → e.g. {1, 2}
+ *       `GetKeyVersionsAt("SEALED_KEY", "KEY_ENC_KEY")` -> e.g. {1, 2}
  *
  * @tparam Args  Pack of path-argument types (strings, integers, etc.).
  * @param  p_Args  One or more keys describing the path into the JSON tree.
@@ -644,24 +724,24 @@ template <typename... Args>
  */
 template <typename... Args>
 [[nodiscard]] inline std::vector<uint32_t> GetKeyVersionsAt(Args &&...p_Args) noexcept {
-  std::shared_ptr<nlohmann::json> s_KeyStore{std::atomic_load(&key_store::m_KeyStore)};
+  std::shared_ptr<nlohmann::json> s_KeyStore{std::atomic_load(&key_store::g_KeyStore)};
   if (!s_KeyStore || s_KeyStore->is_null()) {
     return {};
   }
   const nlohmann::json *s_CurrentNode{s_KeyStore.get()};
   try {
-    auto s_Update = [&](auto &&p_Arg) {
+    auto s_Update{[&](auto &&p_Arg) {
       const std::string s_Key{key_store_utils::ToJsonKeyStringImpl(std::forward<decltype(p_Arg)>(p_Arg))};
-      s_CurrentNode = &s_CurrentNode->at(s_Key); };
+      s_CurrentNode = &s_CurrentNode->at(s_Key); }};
     (s_Update(std::forward<Args>(p_Args)), ...);
     if (!s_CurrentNode->is_object()) {
       return {};
     }
     std::vector<uint32_t> s_Versions;
-    for (auto it = s_CurrentNode->begin(); it != s_CurrentNode->end(); ++it) {
-      const std::string &s_KeyStr{it.key()};
+    for (auto l_It{s_CurrentNode->begin()}; l_It != s_CurrentNode->end(); ++l_It) {
+      const std::string &s_KeyStr{l_It.key()};
       uint32_t s_Ver{};
-      const auto [s_Ptr, s_Ec] = std::from_chars(s_KeyStr.data(), s_KeyStr.data() + s_KeyStr.size(), s_Ver);
+      const auto [s_Ptr, s_Ec]{std::from_chars(s_KeyStr.data(), s_KeyStr.data() + s_KeyStr.size(), s_Ver)};
       if (s_Ec == std::errc{} && s_Ptr == s_KeyStr.data() + s_KeyStr.size()) {
         s_Versions.push_back(s_Ver);
       }

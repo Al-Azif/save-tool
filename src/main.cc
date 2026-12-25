@@ -18,10 +18,12 @@
  *     - Security header injection
  */
 
+// Self
+
 // C
-#include <csignal> // std::signal
 
 // C++
+#include <csignal>    // SIGINT, SIGTERM, std::signal
 #include <cstddef>    // size_t
 #include <filesystem> // std::filesystem::canonical, std::filesystem::exists, std::filesystem::path
 #include <functional> // std::function
@@ -29,17 +31,21 @@
 #include <thread>     // std::thread::hardware_concurrency
 
 // Other libraries
-#include <drogon/drogon.h> // drogon::app
-#include <gflags/gflags.h> // DEFINE_int32, DEFINE_string
-#include <glog/logging.h>  // LOG
+#include <drogon/HttpAppFramework.h> // drogon::app
+#include <drogon/HttpRequest.h>      // drogon::HttpRequestPtr
+#include <drogon/HttpResponse.h>     // drogon::HttpResponse::newFileResponse, drogon::HttpResponse::newHttpResponse, drogon::HttpResponsePtr
+#include <drogon/HttpTypes.h>        // drogon::Get, drogon::k401Unauthorized
+#include <drogon/drogon_callbacks.h> // drogon::AdviceCallback, drogon::AdviceChainCallback
+#include <gflags/gflags.h>           // DEFINE_int32, DEFINE_string
+#include <glog/logging.h>            // google::InitGoogleLogging, google::InstallFailureSignalHandler, LOG
+#include <trantor/utils/Logger.h>    // trantor::Logger::kWarn
 
 // This Project's
 #include "key_store.h"            // key_store::LoadKeyStore
-#include "save_data_controller.h" // api::SaveDataController, api::TempUploadDir
+#include "save_data_controller.h" // api::TempUploadDir
 
 // Banned
-// Note: main.cc does not include banned.h because it does not perform raw
-// buffer operations. All string handling goes through std::string and gflags.
+#include "../external/banned/banned.h"
 
 // ============================================================================
 // Command-line flags

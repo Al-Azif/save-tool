@@ -41,34 +41,48 @@
 // C
 
 // C++
-#include <atomic>       // std::atomic
-#include <cctype>       // std::toupper, std::tolower
-#include <chrono>       // std::chrono::milliseconds, std::chrono::minutes, std::chrono::steady_clock, std::chrono::steady_clock::time_point, std::chrono_literals
-#include <filesystem>   // std::filesystem::create_directories, std::filesystem::exists, std::filesystem::is_directory, std::filesystem::last_write_time, std::filesystem::path, std::filesystem::remove_all, std::filesystem::temp_directory_path
-#include <fstream>      // std::ofstream, std::ifstream
+#include <algorithm>    // std::copy
+#include <atomic>       // std::atomic, std::memory_order_acq_rel, std::memory_order_acquire
+#include <cctype>       // std::toupper
+#include <chrono>       // std::chrono::milliseconds, std::chrono::minutes, std::chrono::steady_clock::now, std::chrono::steady_clock::time_point, std::chrono_literals
+#include <cstddef>      // size_t
+#include <cstdint>      // uint32_t, uint64_t, uint8_t
+#include <cstring>      // std::memcmp, std::memmove, std::memset
+#include <filesystem>   // std::filesystem::create_directories, std::filesystem::exists, std::filesystem::file_time_type::clock::now, std::filesystem::is_directory, std::filesystem::last_write_time, std::filesystem::path, std::filesystem::remove_all, std::filesystem::temp_directory_path
+#include <fstream>      // std::ifstream, std::ofstream
 #include <functional>   // std::ref
-#include <future>       // std::future, std::future_status, std::promise
+#include <future>       // std::future, std::future_status::timeout, std::promise
+#include <iomanip>      // std::setfill, std::setw
+#include <ios>          // std::hex, std::ios::binary
+#include <iostream>     // std::cerr
+#include <iterator>     // std::istreambuf_iterator
+#include <memory>       // std::make_shared, std::shared_ptr
 #include <mutex>        // std::lock_guard, std::mutex
-#include <string>       // std::string, std::to_string
+#include <sstream>      // std::ostringstream
+#include <stdexcept>    // std::invalid_argument
+#include <string>       // std::string, std::string::npos, std::to_string
 #include <system_error> // std::error_code
 #include <thread>       // std::this_thread::sleep_for, std::this_thread::yield, std::thread
-#include <type_traits>  // std::is_same, std::enable_if
-#include <utility>      // std::pair
+#include <type_traits>  // std::remove_const_t, std::remove_reference_t
+#include <utility>      // std::move, std::pair
 #include <vector>       // std::vector
 
 // Other libraries
-#include <gflags/gflags.h>
-#include <gtest/gtest.h>       // testing macros
-#include <jsoncpp/json/json.h> // Json::Value
-#include <openssl/rand.h>      // RAND_bytes
+#include <drogon/HttpRequest.h>  // drogon::HttpRequest::newHttpRequest, drogon::HttpRequestPtr
+#include <drogon/HttpResponse.h> // drogon::HttpResponsePtr
+#include <drogon/HttpTypes.h>    // drogon::k200OK, drogon::k400BadRequest, drogon::k401Unauthorized, drogon::k404NotFound, drogon::Post
+#include <gflags/gflags.h>       // DEFINE_int32, DEFINE_string
+#include <gtest/gtest.h>         // ADD_FAILURE, ASSERT_EQ, ASSERT_GE, ASSERT_NE, ASSERT_TRUE, EXPECT_EQ, EXPECT_FALSE, EXPECT_LE, EXPECT_NE, EXPECT_THROW, EXPECT_TRUE, SCOPED_TRACE, TEST
+#include <jsoncpp/json/json.h>   // Json::Reader, Json::Value
+#include <openssl/rand.h>        // RAND_bytes
 
 // This Project's
-#include "common.h"        // IsPathSafe
-#include "crypto.h"        // Cmac
+#include "common.h"        // IsPathSafe, PackDirToZipFile
+#include "crypto.h"        // AesDecryptCbcCts, AesEncryptCbcCts, Cmac
 #include "key_store.h"     // key_store::GetKeyData, key_store::LoadKeyStore
 #include "mapped_buffer.h" // MappedBuffer
-#include "pfs.h"           // pfs::pfs_header
-#include "save_data.h"     // save_data::BuildEncryptContextFromParams, save_data::VerifyOpenPsidDigest
+#include "pfs.h"           // KEYMGR_OPEN_PSID_SIZE, pfs::PFS_FORMAT_32, pfs::PFS_FORMAT_32_SIGNED, pfs::pfs_header, pfs::PfsCreateImage, PFS_HASH_SIZE, PFS_MODE_ENCRYPTED_FLAG, PFS_MODE_SIGNED_FLAG
+#include "save_data.h"     // save_data::BuildEncryptContextFromParams, save_data::Decrypt, save_data::Encrypt, save_data::encrypt_context, save_data::sd_auth_code, save_data::sd_auth_code_info, save_data::VerifyOpenPsidDigest, SD_AUTH_CODE_OFFSET
 #include "sfo.h"           // sfo::BuildData, sfo::GetValue, sfo::Read, sfo::SfoData, sfo::Write
 
 // Banned
@@ -1396,7 +1410,7 @@ TEST(SaveDataController, CleanupExpiredJobs) {
     j->result_path = path;
     SaveDataControllerTest::InsertJob(ctrl, id, j); };
 
-  std::chrono::_V2::steady_clock::time_point now{std::chrono::steady_clock::now()};
+  std::chrono::steady_clock::time_point now{std::chrono::steady_clock::now()};
   // job1: complete and old -> should be removed
   std::filesystem::path dir1{std::filesystem::temp_directory_path() / "job1dir"};
   std::filesystem::create_directories(dir1);

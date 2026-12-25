@@ -1,6 +1,3 @@
-// This is an open source non-commercial project. Dear PVS-Studio, please check it.
-// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
-
 /*
  * File: pfs.cc
  *
@@ -36,33 +33,32 @@
 // C
 
 // C++
-#include <algorithm>  // std::any_of, std::find, std::find_if, std::max, std::min, std::sort
-#include <climits>    // CHAR_BIT
-#include <cstddef>    // size_t
-#include <cstdint>    // uint8_t, uint16_t, uint32_t, uint64_t
-#include <cstring>    // std::memcmp, std::memmove, std::memset
-#include <ctime>      // std::time
-#include <filesystem> // std::filesystem::create_directories, std::filesystem::directory_iterator, std::filesystem::exists, std::filesystem::file_size, std::filesystem::is_directory, std::filesystem::path, std::filesystem::relative, std::filesystem::weakly_canonical
-#include <fstream>    // std::ifstream, std::ofstream
-#include <functional> // std::function
-#include <ios>        // std::ios::binary, std::ios::in, std::ios::out, std::ios::trunc, std::streamsize
-#include <map>        // std::map
-#include <string>     // std::string
-#include <utility>    // std::move
-#include <vector>     // std::vector
+#include <algorithm>     // std::all_of, std::any_of, std::fill, std::find, std::find_if, std::max, std::min, std::sort
+#include <cstddef>       // offsetof, size_t
+#include <cstdint>       // int32_t, int64_t, uint16_t, UINT32_MAX, uint32_t, uint64_t
+#include <cstring>       // std::memchr, std::memcmp, std::memmove, std::memset
+#include <filesystem>    // std::filesystem::create_directories, std::filesystem::directory_entry, std::filesystem::directory_iterator, std::filesystem::exists, std::filesystem::file_size, std::filesystem::is_directory, std::filesystem::path, std::filesystem::path::preferred_separator, std::filesystem::weakly_canonical
+#include <fstream>       // std::ifstream, std::ofstream
+#include <ios>           // std::ios::binary, std::ios::in, std::ios::out, std::ios::trunc, std::streamsize
+#include <limits>        // std::numeric_limits
+#include <map>           // std::map
+#include <string>        // std::string, std::string::npos
+#include <unordered_map> // std::unordered_map
+#include <unordered_set> // std::unordered_set
+#include <utility>       // std::move
+#include <vector>        // std::vector
 
 // Other libraries
 #include <glog/logging.h> // LOG, VLOG
+#include <zlib.h>         // uLongf, uncompress, Z_OK
 
 // This Project's
-#include "common.h" // Hex, HexDump, UNUSED
-#include "crypto.h" // AesDecryptXts, AesEncryptXts
+#include "common.h"        // Hex, UNUSED
+#include "crypto.h"        // AesDecryptXts, AesEncryptXts, HmacSha256
+#include "mapped_buffer.h" // MappedBuffer
 
 // Banned
 #include "../external/banned/banned.h"
-
-// @brief Convenience macro - element count for a C-style array.
-#define COUNT_OF(x) (sizeof(x) / sizeof(x[0]))
 
 namespace pfs {
 
@@ -97,6 +93,14 @@ unsigned int ilog2_64(uint64_t n) {
 // Block I/O
 // ============================================================================
 
+static bool ValidBlockRange(const pfs_context &ctx, uint64_t first, uint64_t count) {
+  if (!ctx.basic_block_size) {
+    return false;
+  }
+  const uint64_t blocks{ctx.data.size() / ctx.basic_block_size};
+  return first <= blocks && count <= blocks - first;
+}
+
 /*
  * @brief Reads @p p_BlockCount basic blocks starting at @p p_BlockNo into @p
  *        p_Data, decrypting them in-place if the image is encrypted.
@@ -121,17 +125,18 @@ unsigned int ilog2_64(uint64_t n) {
  * @return true on success.
  */
 bool PfsReadBlocks(pfs_context &p_Ctx, uint64_t p_BlockNo, unsigned char *p_Data, uint64_t p_BlockCount) {
-  uint64_t s_Offset{p_BlockNo << p_Ctx.basic_block_size_shift};
-  uint64_t s_DataSize{p_BlockCount << p_Ctx.basic_block_size_shift};
-
-  if (s_Offset + s_DataSize > p_Ctx.data.size()) {
-    LOG(ERROR) << "PFS read out of bounds: offset=" << Hex(s_Offset) << " size=" << Hex(s_DataSize) << " total=" << Hex(p_Ctx.data.size());
+  if (!ValidBlockRange(p_Ctx, p_BlockNo, p_BlockCount) || (p_BlockCount && !p_Data)) {
+    LOG(ERROR) << "Invalid PFS read: block=" << p_BlockNo << " count=" << p_BlockCount << " block_size=" << Hex(p_Ctx.basic_block_size) << " image_size=" << Hex(p_Ctx.data.size()) << " null_output=" << !p_Data;
     return false;
   }
-
-  // Copy raw (potentially encrypted) data into the caller's buffer.
-  std::memmove(p_Data, p_Ctx.data.data() + s_Offset, s_DataSize);
-
+  if (!p_BlockCount) {
+    return true;
+  }
+  const uint64_t s_Offset{p_BlockNo * p_Ctx.basic_block_size};
+  const uint64_t s_DataSize{p_BlockCount * p_Ctx.basic_block_size};
+  if (p_Ctx.is_encrypted && (p_Ctx.encdec_sector_size != PFS_ENCDEC_SECTOR_SIZE || p_Ctx.encdec_sector_size_shift != PFS_ENCDEC_SECTOR_SIZE_SHIFT || (p_Ctx.xts_key.size() != 32 && p_Ctx.xts_key.size() != 64))) {
+    return false;
+  }
   if (p_Ctx.is_encrypted) {
     // Decrypt using AES-XTS, one sector at a time.
     uint64_t s_SectorSize{p_Ctx.encdec_sector_size};
@@ -151,12 +156,14 @@ bool PfsReadBlocks(pfs_context &p_Ctx, uint64_t p_BlockNo, unsigned char *p_Data
       // Reuse the pre-built XTS key and scratch buffer from the context. Pass
       // half the combined key length so AesDecryptXts selects the correct
       // cipher variant.
-      if (AesDecryptXts(p_Ctx.xts_key.data(), p_Ctx.xts_key.size() / 2, s_Iv, p_Data + l_Pos, s_CurSize, p_Ctx.sector_scratch) != s_CurSize) {
+      if (AesDecryptXts(p_Ctx.xts_key.data(), p_Ctx.xts_key.size() / 2, s_Iv, p_Ctx.data.data() + s_Offset + l_Pos, s_CurSize, p_Ctx.sector_scratch) != s_CurSize) {
         LOG(ERROR) << "XTS decryption failed at sector " << s_SectorNo;
         return false;
       }
       std::memmove(p_Data + l_Pos, p_Ctx.sector_scratch.data(), s_CurSize);
     }
+  } else {
+    std::memmove(p_Data, p_Ctx.data.data() + s_Offset, s_DataSize);
   }
 
   return true;
@@ -209,7 +216,7 @@ uint64_t PfsLbnToSize(const pfs_context &p_Ctx, uint64_t p_Size, uint64_t p_Lbn)
  *        comparison against the header's copy).
  */
 bool PfsIsSuperRootDinode(const pfs_context &p_Ctx, const pfs_dinode *p_Dinode) {
-  return std::memcmp(&p_Ctx.header->super_root_dinode, p_Dinode, sizeof(*p_Dinode)) == 0;
+  return p_Ctx.header && p_Dinode && (p_Dinode == &p_Ctx.header->super_root_dinode || std::memcmp(&p_Ctx.header->super_root_dinode, p_Dinode, sizeof(*p_Dinode)) == 0);
 }
 
 /*
@@ -221,7 +228,7 @@ bool PfsIsSuperRootDinode(const pfs_context &p_Ctx, const pfs_dinode *p_Dinode) 
  *     first direct_blocks entry is the base block number; all subsequent
  *     blocks are sequential.
  *   - **Indexed mode** (default): block numbers are read from the
- *     direct_blocks array. Indirect blocks are not yet supported here.
+ *     direct_blocks array followed by one indirect block.
  *
  * @param p_Ctx          PFS context.
  * @param p_Dinode       Dinode to query (expected to be the super-root).
@@ -230,24 +237,11 @@ bool PfsIsSuperRootDinode(const pfs_context &p_Ctx, const pfs_dinode *p_Dinode) 
  * @return true on success.
  */
 bool PfsGetBlockNoSino(pfs_context &p_Ctx, const pfs_dinode *p_Dinode, uint64_t p_BlockCounter, uint64_t *p_BlockNo) {
-  uint64_t s_MaxBlockCount{0};
-
-  switch (p_Ctx.format) {
-  case PFS_FORMAT_32:
-    s_MaxBlockCount = p_Ctx.header->super_root_dinode.di32.block_count;
-    break;
-  case PFS_FORMAT_64:
-    s_MaxBlockCount = p_Ctx.header->super_root_dinode.di64.block_count;
-    break;
-  case PFS_FORMAT_32_SIGNED:
-    s_MaxBlockCount = p_Ctx.header->super_root_dinode.sdi32.block_count;
-    break;
-  case PFS_FORMAT_64_SIGNED:
-    s_MaxBlockCount = p_Ctx.header->super_root_dinode.sdi64.block_count;
-    break;
+  if (!p_Ctx.header || !p_Dinode || !p_BlockNo) {
+    return false;
   }
-
-  if (s_MaxBlockCount < p_BlockCounter + 1) {
+  const auto s_MaxBlockCount = p_Ctx.header->super_root_dinode.sdi64.block_count;
+  if (p_BlockCounter >= s_MaxBlockCount) {
     LOG(ERROR) << "Block counter exceeds max block count: " << p_BlockCounter + 1 << "/" << s_MaxBlockCount;
     return false;
   }
@@ -272,7 +266,7 @@ bool PfsGetBlockNoSino(pfs_context &p_Ctx, const pfs_dinode *p_Dinode, uint64_t 
     // uses sdi64 format, so indirect_blocks[0] holds the block number of a
     // level-0 indirect block containing pfs_sblock64 entries.
     uint64_t s_IndBlockNo{p_Dinode->sdi64.indirect_blocks[0].block_no};
-    if (s_IndBlockNo == 0) {
+    if (p_BlockCounter - PFS_DIRECT_BLOCK_MAX_COUNT >= p_Ctx.indirect_ptrs_per_block || p_Ctx.indirect_scratch_0.size() < p_Ctx.basic_block_size || s_IndBlockNo == 0) {
       LOG(ERROR) << "No indirect block for super-root dinode, but block " << p_BlockCounter << " required";
       return false;
     }
@@ -316,6 +310,9 @@ bool PfsGetBlockNoSino(pfs_context &p_Ctx, const pfs_dinode *p_Dinode, uint64_t 
  * list) and an offset within that block.
  */
 bool PfsGetDinode(pfs_context &p_Ctx, uint32_t p_Ino, pfs_dinode *p_Dinode) {
+  if (!p_Dinode || !p_Ctx.header || p_Ino >= p_Ctx.header->dinode_count || !p_Ctx.inodes_per_block || !p_Ctx.dinode_struct_size || p_Ctx.dinode_struct_size > sizeof(*p_Dinode) || p_Ctx.inodes_per_block > p_Ctx.basic_block_size / p_Ctx.dinode_struct_size || p_Ctx.dinode_scratch.size() < p_Ctx.basic_block_size) {
+    return false;
+  }
   size_t s_Idx1{p_Ino / p_Ctx.inodes_per_block};
   size_t s_Idx2{p_Ino % p_Ctx.inodes_per_block};
 
@@ -332,6 +329,7 @@ bool PfsGetDinode(pfs_context &p_Ctx, uint32_t p_Ino, pfs_dinode *p_Dinode) {
     return false;
   }
 
+  std::memset(p_Dinode, 0, sizeof(*p_Dinode));
   std::memmove(p_Dinode, p_Ctx.dinode_scratch.data() + s_DinodeOffset, p_Ctx.dinode_struct_size);
   return true;
 }
@@ -366,214 +364,91 @@ bool PfsGetDinode(pfs_context &p_Ctx, uint32_t p_Ino, pfs_dinode *p_Dinode) {
  */
 bool PfsGetBlockList(pfs_context &p_Ctx, const pfs_dinode *p_Dinode, std::vector<uint64_t> &p_BlockList) {
   p_BlockList.clear();
-
-  bool s_IsSuperRoot{PfsIsSuperRootDinode(p_Ctx, p_Dinode)};
-  // The super-root dinode always uses the signed-64 layout.
-  pfs_format s_DbFormat{s_IsSuperRoot ? PFS_FORMAT_64_SIGNED : p_Ctx.format};
-  pfs_format s_IbFormat{p_Ctx.format};
-
-  uint64_t s_RealSize{p_Dinode->size};
-  uint64_t s_NeededBlockCount{0};
-  uint64_t s_ContigBlockCount{0};
-  uint64_t s_ProcessedSize{0};
-
-  // --- Stage 1: direct blocks -----------------------------------------------
-  switch (s_DbFormat) {
-  case PFS_FORMAT_32:
-    s_NeededBlockCount = p_Dinode->di32.block_count;
-    for (size_t i{0}; i < PFS_DIRECT_BLOCK_MAX_COUNT; ++i) {
-      uint64_t s_BNo{p_Dinode->di32.direct_blocks[i].block_no};
-      if (s_BNo == 0xFFFFFFFF) {
-        // Sentinel: remaining blocks are contiguous.
-        s_ContigBlockCount = s_NeededBlockCount - i;
-        break;
-      }
-      p_BlockList.push_back(s_BNo);
-      s_ProcessedSize += PfsLbnToSize(p_Ctx, s_RealSize, p_BlockList.size() - 1);
-      if (s_ProcessedSize >= s_RealSize) {
-        return true;
-      }
-    }
-    break;
-  case PFS_FORMAT_64:
-    s_NeededBlockCount = p_Dinode->di64.block_count;
-    for (size_t i{0}; i < PFS_DIRECT_BLOCK_MAX_COUNT; ++i) {
-      uint64_t s_BNo{p_Dinode->di64.direct_blocks[i].block_no};
-      if (s_BNo == 0xFFFFFFFFFFFFFFFF) {
-        s_ContigBlockCount = s_NeededBlockCount - i;
-        break;
-      }
-      p_BlockList.push_back(s_BNo);
-      s_ProcessedSize += PfsLbnToSize(p_Ctx, s_RealSize, p_BlockList.size() - 1);
-      if (s_ProcessedSize >= s_RealSize) {
-        return true;
-      }
-    }
-    break;
-  case PFS_FORMAT_32_SIGNED:
-    s_NeededBlockCount = p_Dinode->sdi32.block_count;
-    for (size_t i{0}; i < PFS_DIRECT_BLOCK_MAX_COUNT; ++i) {
-      uint64_t s_BNo{p_Dinode->sdi32.direct_blocks[i].block_no};
-      if (s_BNo == 0xFFFFFFFF) {
-        s_ContigBlockCount = s_NeededBlockCount - i;
-        break;
-      }
-      p_BlockList.push_back(s_BNo);
-      s_ProcessedSize += PfsLbnToSize(p_Ctx, s_RealSize, p_BlockList.size() - 1);
-      if (s_ProcessedSize >= s_RealSize) {
-        return true;
-      }
-    }
-    break;
-  case PFS_FORMAT_64_SIGNED:
-    s_NeededBlockCount = p_Dinode->sdi64.block_count;
-    for (size_t i{0}; i < PFS_DIRECT_BLOCK_MAX_COUNT; ++i) {
-      uint64_t s_BNo{p_Dinode->sdi64.direct_blocks[i].block_no};
-      if (s_BNo == 0xFFFFFFFFFFFFFFFF) {
-        s_ContigBlockCount = s_NeededBlockCount - i;
-        break;
-      }
-      p_BlockList.push_back(s_BNo);
-      s_ProcessedSize += PfsLbnToSize(p_Ctx, s_RealSize, p_BlockList.size() - 1);
-      if (s_ProcessedSize >= s_RealSize) {
-        return true;
-      }
-    }
-    break;
+  if (!p_Dinode || !p_Ctx.header || !p_Ctx.basic_block_size || p_Dinode->size > p_Ctx.data.size()) {
+    return false;
   }
-
-  // Handle the contiguous-blocks optimisation: when a sentinel entry is
-  // encountered, the remaining blocks are sequential starting from the last
-  // explicit block number.
-  if (s_ContigBlockCount > 0 && !p_BlockList.empty()) {
-    for (uint64_t j{0}; j < s_ContigBlockCount; ++j) {
-      p_BlockList.push_back(p_BlockList.back() + 1);
-      s_ProcessedSize += PfsLbnToSize(p_Ctx, s_RealSize, p_BlockList.size() - 1);
-      if (s_ProcessedSize >= s_RealSize) {
-        return true;
-      }
-    }
-  }
-
-  // --- Stage 2: level-0 indirect block (single indirection) -----------------
-  uint64_t s_IndirectBlockNo{0};
-  switch (s_DbFormat) {
-  case PFS_FORMAT_32:
-    s_IndirectBlockNo = p_Dinode->di32.indirect_blocks[0].block_no;
-    break;
-  case PFS_FORMAT_64:
-    s_IndirectBlockNo = p_Dinode->di64.indirect_blocks[0].block_no;
-    break;
-  case PFS_FORMAT_32_SIGNED:
-    s_IndirectBlockNo = p_Dinode->sdi32.indirect_blocks[0].block_no;
-    break;
-  case PFS_FORMAT_64_SIGNED:
-    s_IndirectBlockNo = p_Dinode->sdi64.indirect_blocks[0].block_no;
-    break;
-  }
-
-  if (s_IndirectBlockNo != 0 && s_ProcessedSize < s_RealSize) {
-    if (!PfsReadBlocks(p_Ctx, s_IndirectBlockNo, p_Ctx.indirect_scratch_0.data(), 1)) {
-      LOG(ERROR) << "Unable to read indirect block " << s_IndirectBlockNo;
+  const uint64_t needed{p_Dinode->size ? 1 + (p_Dinode->size - 1) / p_Ctx.basic_block_size : 1};
+  auto append = [&](uint64_t block) {
+    if (!block || !ValidBlockRange(p_Ctx, block, 1)) {
+      LOG(ERROR) << "Invalid PFS data block " << block << " at file block index " << p_BlockList.size();
       return false;
     }
+    p_BlockList.push_back(block);
+    return true; };
 
-    for (size_t j{0}; j < p_Ctx.indirect_ptrs_per_block; ++j) {
-      uint64_t s_BNo{0};
-      switch (s_IbFormat) {
-      case PFS_FORMAT_32:
-        s_BNo = reinterpret_cast<pfs_block32 *>(p_Ctx.indirect_scratch_0.data())[j].block_no;
-        break;
-      case PFS_FORMAT_64:
-        s_BNo = reinterpret_cast<pfs_block64 *>(p_Ctx.indirect_scratch_0.data())[j].block_no;
-        break;
-      case PFS_FORMAT_32_SIGNED:
-        s_BNo = reinterpret_cast<pfs_sblock32 *>(p_Ctx.indirect_scratch_0.data())[j].block_no;
-        break;
-      case PFS_FORMAT_64_SIGNED:
-        s_BNo = reinterpret_cast<pfs_sblock64 *>(p_Ctx.indirect_scratch_0.data())[j].block_no;
-        break;
-      }
-      p_BlockList.push_back(s_BNo);
-      s_ProcessedSize += PfsLbnToSize(p_Ctx, s_RealSize, p_BlockList.size() - 1);
-      if (s_ProcessedSize >= s_RealSize) {
-        return true;
-      }
+  // Indirect entries use the image format even when the inline inode is sdi64.
+  auto readPointer = [&](const unsigned char *data, size_t i) -> uint64_t {
+    switch (p_Ctx.format) {
+    case PFS_FORMAT_32: return reinterpret_cast<const pfs_block32 *>(data)[i].block_no;
+    case PFS_FORMAT_64: return reinterpret_cast<const pfs_block64 *>(data)[i].block_no;
+    case PFS_FORMAT_32_SIGNED: return reinterpret_cast<const pfs_sblock32 *>(data)[i].block_no;
+    case PFS_FORMAT_64_SIGNED: return reinterpret_cast<const pfs_sblock64 *>(data)[i].block_no;
     }
-  }
-
-  // --- Stage 3: level-1 indirect block (double indirection) -----------------
-  switch (s_DbFormat) {
-  case PFS_FORMAT_32:
-    s_IndirectBlockNo = p_Dinode->di32.indirect_blocks[1].block_no;
-    break;
-  case PFS_FORMAT_64:
-    s_IndirectBlockNo = p_Dinode->di64.indirect_blocks[1].block_no;
-    break;
-  case PFS_FORMAT_32_SIGNED:
-    s_IndirectBlockNo = p_Dinode->sdi32.indirect_blocks[1].block_no;
-    break;
-  case PFS_FORMAT_64_SIGNED:
-    s_IndirectBlockNo = p_Dinode->sdi64.indirect_blocks[1].block_no;
-    break;
-  }
-
-  if (s_IndirectBlockNo != 0 && s_ProcessedSize < s_RealSize) {
-    // Read the level-1 indirect block (contains pointers to level-0 blocks).
-    if (!PfsReadBlocks(p_Ctx, s_IndirectBlockNo, p_Ctx.indirect_scratch_1.data(), 1)) {
-      LOG(ERROR) << "Unable to read level 1 indirect block " << s_IndirectBlockNo;
+    return 0; };
+  auto readLeaf = [&](uint64_t block) {
+    auto &leaf = p_Ctx.indirect_scratch_0;
+    if (!block || leaf.size() < p_Ctx.basic_block_size || !PfsReadBlocks(p_Ctx, block, leaf.data(), 1)) {
+      LOG(ERROR) << "Unable to read PFS indirect block " << block;
       return false;
     }
-
-    for (size_t j{0}; j < p_Ctx.indirect_ptrs_per_block && s_ProcessedSize < s_RealSize; ++j) {
-      uint64_t s_SubBlockNo{0};
-      switch (s_IbFormat) {
-      case PFS_FORMAT_32:
-        s_SubBlockNo = reinterpret_cast<pfs_block32 *>(p_Ctx.indirect_scratch_1.data())[j].block_no;
-        break;
-      case PFS_FORMAT_64:
-        s_SubBlockNo = reinterpret_cast<pfs_block64 *>(p_Ctx.indirect_scratch_1.data())[j].block_no;
-        break;
-      case PFS_FORMAT_32_SIGNED:
-        s_SubBlockNo = reinterpret_cast<pfs_sblock32 *>(p_Ctx.indirect_scratch_1.data())[j].block_no;
-        break;
-      case PFS_FORMAT_64_SIGNED:
-        s_SubBlockNo = reinterpret_cast<pfs_sblock64 *>(p_Ctx.indirect_scratch_1.data())[j].block_no;
-        break;
-      }
-
-      // Read the level-0 indirect block pointed to by this entry.
-      if (!PfsReadBlocks(p_Ctx, s_SubBlockNo, p_Ctx.indirect_scratch_0.data(), 1)) {
-        LOG(ERROR) << "Unable to read level 0 indirect block " << s_SubBlockNo;
+    for (size_t i{0}; i < p_Ctx.indirect_ptrs_per_block && p_BlockList.size() < needed; ++i) {
+      if (!append(readPointer(leaf.data(), i))) {
         return false;
       }
-
-      for (size_t k{0}; k < p_Ctx.indirect_ptrs_per_block; ++k) {
-        uint64_t s_BNo{0};
-        switch (s_IbFormat) {
-        case PFS_FORMAT_32:
-          s_BNo = reinterpret_cast<pfs_block32 *>(p_Ctx.indirect_scratch_0.data())[k].block_no;
-          break;
-        case PFS_FORMAT_64:
-          s_BNo = reinterpret_cast<pfs_block64 *>(p_Ctx.indirect_scratch_0.data())[k].block_no;
-          break;
-        case PFS_FORMAT_32_SIGNED:
-          s_BNo = reinterpret_cast<pfs_sblock32 *>(p_Ctx.indirect_scratch_0.data())[k].block_no;
-          break;
-        case PFS_FORMAT_64_SIGNED:
-          s_BNo = reinterpret_cast<pfs_sblock64 *>(p_Ctx.indirect_scratch_0.data())[k].block_no;
-          break;
+    }
+    return true; };
+  auto collect = [&](const auto &inode) {
+    if (!p_Dinode->size && !inode.block_count) {
+      return true;
+    }
+    for (const auto &entry : inode.direct_blocks) {
+      if (entry.block_no == std::numeric_limits<decltype(entry.block_no)>::max()) {
+        if (p_BlockList.empty() || inode.block_count < needed) {
+          return false;
         }
-        p_BlockList.push_back(s_BNo);
-        s_ProcessedSize += PfsLbnToSize(p_Ctx, s_RealSize, p_BlockList.size() - 1);
-        if (s_ProcessedSize >= s_RealSize) {
-          return true;
+        while (p_BlockList.size() < needed) {
+          if (!append(p_BlockList.back() + 1)) {
+            return false;
+          }
         }
+        return true;
+      }
+      if (!append(entry.block_no)) {
+        return false;
+      }
+      if (p_BlockList.size() == needed) {
+        return true;
       }
     }
+    if (!readLeaf(inode.indirect_blocks[0].block_no)) {
+      return false;
+    }
+    if (p_BlockList.size() == needed) {
+      return true;
+    }
+    auto &parent = p_Ctx.indirect_scratch_1;
+    const auto root{inode.indirect_blocks[1].block_no};
+    if (!root || parent.size() < p_Ctx.basic_block_size || !PfsReadBlocks(p_Ctx, root, parent.data(), 1)) {
+      LOG(ERROR) << "Unable to read PFS double-indirect block " << root;
+      return false;
+    }
+    for (size_t i{0}; i < p_Ctx.indirect_ptrs_per_block && p_BlockList.size() < needed; ++i) {
+      if (!readLeaf(readPointer(parent.data(), i))) {
+        return false;
+      }
+    }
+    return p_BlockList.size() == needed; };
+  switch (PfsIsSuperRootDinode(p_Ctx, p_Dinode) ? PFS_FORMAT_64_SIGNED : p_Ctx.format) {
+  case PFS_FORMAT_32:
+    return collect(p_Dinode->di32);
+  case PFS_FORMAT_64:
+    return collect(p_Dinode->di64);
+  case PFS_FORMAT_32_SIGNED:
+    return collect(p_Dinode->sdi32);
+  case PFS_FORMAT_64_SIGNED:
+    return collect(p_Dinode->sdi64);
   }
-
-  return true;
+  return false;
 }
 
 // ============================================================================
@@ -584,9 +459,7 @@ bool PfsGetBlockList(pfs_context &p_Ctx, const pfs_dinode *p_Dinode, std::vector
  * @brief Reads raw (uncompressed) file data from the block list.
  *
  * Translates the byte-level offset and size into block reads, handling partial
- * first/last blocks and cross-block boundaries. When the read starts in the
- * middle of a block, two consecutive blocks are read into a temporary buffer
- * so that the requested byte range can be copied out contiguously.
+ * first/last blocks independently of physical block order.
  *
  * @param p_Ctx       PFS context.
  * @param p_BlockList Pre-computed block list for the file.
@@ -597,39 +470,40 @@ bool PfsGetBlockList(pfs_context &p_Ctx, const pfs_dinode *p_Dinode, std::vector
  * @return true on success.
  */
 bool PfsFileReadRaw(pfs_context &p_Ctx, const std::vector<uint64_t> &p_BlockList, uint64_t p_FileSize, uint64_t p_Offset, unsigned char *p_Data, uint64_t p_DataSize) {
-  uint64_t s_StartBlock{PfsOffsetToBlockNo(p_Ctx, p_Offset)};
-  uint64_t s_StartOffset{PfsOffsetInBlock(p_Ctx, p_Offset)};
-  uint64_t s_BlockCount{PfsOffsetToBlockNo(p_Ctx, (p_DataSize + p_Ctx.basic_block_qmask) & p_Ctx.basic_block_mask)};
-  uint64_t s_EndBlock{s_StartBlock + s_BlockCount};
-  uint64_t s_ProcessedSize{0};
-
-  if (s_BlockCount > p_BlockList.size()) {
-    LOG(ERROR) << "Block count exceeds block list size: " << s_BlockCount << " > " << p_BlockList.size();
+  const uint64_t blockSize{p_Ctx.basic_block_size};
+  if (!blockSize || p_Offset > p_FileSize || p_DataSize > p_FileSize - p_Offset) {
+    LOG(ERROR) << "Invalid raw PFS read: offset=" << Hex(p_Offset) << " size=" << Hex(p_DataSize) << " file_size=" << Hex(p_FileSize) << " block_size=" << Hex(blockSize);
+    return false;
+  }
+  if (!p_DataSize) {
+    return true;
+  }
+  if (!p_Data || (p_Offset + p_DataSize - 1) / blockSize >= p_BlockList.size()) {
+    LOG(ERROR) << "Invalid raw PFS read: last block index=" << (p_Offset + p_DataSize - 1) / blockSize << " available blocks=" << p_BlockList.size() << " null_output=" << !p_Data;
     return false;
   }
 
-  // Temporary buffer large enough for two consecutive blocks (needed when the
-  // read starts at a non-zero offset within a block). Uses the pre-allocated
-  // file_read_scratch from pfs_context.
-
-  for (uint64_t i{s_StartBlock}; i < s_EndBlock; ++i) {
-    uint64_t s_CurSize{PfsLbnToSize(p_Ctx, p_FileSize, i)};
-    if (s_ProcessedSize + s_CurSize > p_DataSize) {
-      s_CurSize = p_DataSize - s_ProcessedSize;
+  // Adjacent logical blocks can be separated by metadata, including the backup.
+  while (p_DataSize) {
+    const uint64_t physical{p_BlockList[p_Offset / blockSize]};
+    const uint64_t within{p_Offset % blockSize};
+    const uint64_t chunk{std::min(blockSize - within, p_DataSize)};
+    if (chunk == blockSize) {
+      if (!PfsReadBlocks(p_Ctx, physical, p_Data, 1)) {
+        return false;
+      }
+    } else {
+      auto &scratch = p_Ctx.file_read_scratch;
+      scratch.resize(blockSize);
+      if (!PfsReadBlocks(p_Ctx, physical, scratch.data(), 1)) {
+        return false;
+      }
+      std::memmove(p_Data, scratch.data() + within, chunk);
     }
-
-    // Read one block (or two if the start offset is non-zero and a subsequent
-    // block exists).
-    unsigned int s_ReadBlockCount{(s_StartOffset > 0 && (i + 1) < p_BlockList.size()) ? 2U : 1U};
-    if (!PfsReadBlocks(p_Ctx, p_BlockList[i], p_Ctx.file_read_scratch.data(), s_ReadBlockCount)) {
-      LOG(ERROR) << "Unable to read block " << p_BlockList[i];
-      return false;
-    }
-
-    std::memmove(p_Data + s_ProcessedSize, p_Ctx.file_read_scratch.data() + s_StartOffset, s_CurSize);
-    s_ProcessedSize += s_CurSize;
+    p_Offset += chunk;
+    p_Data += chunk;
+    p_DataSize -= chunk;
   }
-
   return true;
 }
 
@@ -642,10 +516,7 @@ bool PfsFileReadRaw(pfs_context &p_Ctx, const std::vector<uint64_t> &p_BlockList
  *   1. Reads the PFSC header from block 0.
  *   2. Reads the block-offset table that maps compressed-block indices to byte
  *      offsets within the file.
- *   3. For each compressed block that overlaps the requested range, reads the
- *      compressed data. If the compressed size equals the block size the block
- *      is stored uncompressed; otherwise zlib decompression would be applied
- *      (currently stubbed).
+ *   3. Read only the requested blocks, decoding zlib streams if necessary.
  *
  * @param p_Ctx       PFS context.
  * @param p_Dinode    Dinode of the file being read (needed for flags).
@@ -657,7 +528,11 @@ bool PfsFileReadRaw(pfs_context &p_Ctx, const std::vector<uint64_t> &p_BlockList
  * @return true on success.
  */
 bool PfsFileRead(pfs_context &p_Ctx, const pfs_dinode *p_Dinode, const std::vector<uint64_t> &p_BlockList, uint64_t p_FileSize, uint64_t p_Offset, unsigned char *p_Data, uint64_t p_DataSize) {
-  if (p_Offset + p_DataSize > p_FileSize) {
+  if (!p_Dinode || (!p_Data && p_DataSize)) {
+    LOG(ERROR) << "Missing PFS file inode or output buffer";
+    return false;
+  }
+  if (p_Offset > p_FileSize || p_DataSize > p_FileSize - p_Offset) {
     LOG(ERROR) << "Read beyond file size: offset=" << Hex(p_Offset) << " size=" << Hex(p_DataSize) << " file_size=" << Hex(p_FileSize);
     return false;
   }
@@ -668,73 +543,67 @@ bool PfsFileRead(pfs_context &p_Ctx, const pfs_dinode *p_Dinode, const std::vect
     return PfsFileReadRaw(p_Ctx, p_BlockList, p_FileSize, p_Offset, p_Data, p_DataSize);
   }
 
-  // --- PFSC (compressed) path -----------------------------------------------
-
-  // Read block 0 to obtain the PFSC header.
-  std::vector<unsigned char> s_TmpBlock(p_Ctx.basic_block_size, '\0');
-  if (!PfsReadBlocks(p_Ctx, p_BlockList[0], s_TmpBlock.data(), 1)) {
-    LOG(ERROR) << "Unable to read PFSC header block";
+  if (!p_DataSize) {
+    return true;
+  }
+  pfsc_header header{};
+  const uint64_t stored{p_Dinode->size};
+  if (!PfsFileReadRaw(p_Ctx, p_BlockList, stored, 0, reinterpret_cast<unsigned char *>(&header), sizeof(header))) {
+    LOG(ERROR) << "Unable to read PFSC header";
     return false;
   }
-
-  pfsc_header *s_PfscHdr{reinterpret_cast<pfsc_header *>(s_TmpBlock.data())};
-  if (s_PfscHdr->magic != PFSC_MAGIC) {
-    LOG(ERROR) << "Invalid PFSC magic: " << Hex(s_PfscHdr->magic);
+  if (header.magic != PFSC_MAGIC) {
+    LOG(ERROR) << "Invalid PFSC magic: " << Hex(header.magic);
     return false;
   }
-
-  uint64_t s_RoundedFileSize{s_PfscHdr->rounded_file_size};
-  uint64_t s_BlockTableOffset{s_PfscHdr->block_table_offset};
-  uint32_t s_CmpBlockSize{s_PfscHdr->block_size};
-  int s_CmpBlockSizeShift{static_cast<int>(ilog2_64(s_CmpBlockSize))};
-  uint64_t s_CmpBlockCount{s_RoundedFileSize / s_CmpBlockSize + 1};
-
-  // Read the block-offset table (one uint64_t per compressed block).
-  std::vector<uint64_t> s_BlockOffsets(s_CmpBlockCount);
-  if (!PfsFileReadRaw(p_Ctx, p_BlockList, p_Dinode->size, s_BlockTableOffset, reinterpret_cast<unsigned char *>(s_BlockOffsets.data()), s_CmpBlockCount * sizeof(uint64_t))) {
-    LOG(ERROR) << "Unable to read PFSC block offset table";
+  if (!header.block_size || header.block_size > PFS_MAX_BLOCK_SIZE || header.rounded_file_size < p_FileSize || header.rounded_file_size % header.block_size) {
+    LOG(ERROR) << "Invalid PFSC geometry: block_size=" << Hex(header.block_size) << " rounded_size=" << Hex(header.rounded_file_size) << " file_size=" << Hex(p_FileSize);
     return false;
   }
-
-  // Determine which compressed blocks overlap the requested byte range.
-  uint64_t s_StartBlock{p_Offset >> s_CmpBlockSizeShift};
-  uint64_t s_NumBlocks{((p_DataSize + s_CmpBlockSize - 1) >> s_CmpBlockSizeShift)};
-  uint64_t s_EndBlock{s_StartBlock + s_NumBlocks};
-  uint64_t s_StartOffset{p_Offset & (s_CmpBlockSize - 1)};
-  uint64_t s_ProcessedSize{0};
-
-  std::vector<unsigned char> s_WorkIn(PFSC_WORK_DATA_SIZE / 2, '\0');
-  std::vector<unsigned char> s_WorkOut(PFSC_WORK_DATA_SIZE / 2, '\0');
-
-  for (uint64_t i{s_StartBlock}; i < s_EndBlock; ++i) {
-    if (!PfsFileReadRaw(p_Ctx, p_BlockList, p_Dinode->size, s_BlockOffsets[i], s_WorkIn.data(), s_CmpBlockSize)) {
-      LOG(ERROR) << "Unable to read compressed block " << i;
+  const uint64_t blockSize{header.block_size};
+  const uint64_t first{p_Offset / blockSize};
+  const uint64_t last{(p_Offset + p_DataSize - 1) / blockSize};
+  if (header.block_table_offset < sizeof(header) || header.block_table_offset > stored || header.rounded_file_size / blockSize >= (stored - header.block_table_offset) / sizeof(uint64_t)) {
+    return false;
+  }
+  const uint64_t tableEnd{header.block_table_offset + (header.rounded_file_size / blockSize + 1) * sizeof(uint64_t)};
+  if (header.block_data_offset < tableEnd || header.block_data_offset > stored) {
+    return false;
+  }
+  std::vector<uint64_t> offsets(last - first + 2);
+  if (!PfsFileReadRaw(p_Ctx, p_BlockList, stored, header.block_table_offset + first * sizeof(uint64_t), reinterpret_cast<unsigned char *>(offsets.data()), offsets.size() * sizeof(uint64_t))) {
+    LOG(ERROR) << "Unable to read PFSC offset table for blocks " << first << " through " << last;
+    return false;
+  }
+  std::vector<unsigned char> input(blockSize), output(blockSize);
+  for (size_t i{0}; i + 1 < offsets.size(); ++i) {
+    if (offsets[i] < header.block_data_offset || offsets[i + 1] <= offsets[i] || offsets[i + 1] > stored) {
       return false;
     }
-
-    uint64_t s_CompressedSize{s_BlockOffsets[i + 1] - s_BlockOffsets[i]};
-    uint64_t s_CurSize{(i + 1 < s_EndBlock) ? (s_CmpBlockSize - s_StartOffset) : (p_DataSize - s_ProcessedSize)};
-
-    if (s_CompressedSize == s_CmpBlockSize) {
-      // Block is stored uncompressed - direct copy.
-      std::memmove(p_Data + s_ProcessedSize, s_WorkIn.data() + s_StartOffset, s_CurSize);
-    } else {
-      uint64_t s_DecompressedSize{(i + 1) < (s_RoundedFileSize / s_CmpBlockSize) ? s_CmpBlockSize : (s_RoundedFileSize - (s_RoundedFileSize / s_CmpBlockSize - 1) * s_CmpBlockSize)};
-
-      if (s_DecompressedSize < s_CompressedSize) {
-        // Stored uncompressed despite different sizes.
-        std::memmove(p_Data + s_ProcessedSize, s_WorkIn.data() + s_StartOffset, s_CurSize);
-      } else {
-        // TODO: Add zlib decompression support.
-        LOG(ERROR) << "PFSC zlib decompression not yet implemented";
+    const uint64_t length{offsets[i + 1] - offsets[i]};
+    const unsigned char *source{input.data()};
+    if (length > blockSize) {
+      // PFSC represents a zero-filled sector with an oversized extent.
+      std::fill(input.begin(), input.end(), 0);
+    } else if (!PfsFileReadRaw(p_Ctx, p_BlockList, stored, offsets[i], input.data(), length)) {
+      LOG(ERROR) << "Unable to read PFSC block " << first + i << " at offset " << Hex(offsets[i]);
+      return false;
+    } else if (length < blockSize) {
+      uLongf decoded{static_cast<uLongf>(output.size())};
+      const int status{uncompress(output.data(), &decoded, input.data(), length)};
+      if (status != Z_OK || decoded != blockSize) {
+        LOG(ERROR) << "PFSC decompression failed at block " << first + i << ": zlib=" << status << " decoded=" << decoded << " expected=" << blockSize;
         return false;
       }
+      source = output.data();
     }
-
-    s_ProcessedSize += s_CurSize;
-    s_StartOffset = 0;
+    const uint64_t within{p_Offset % blockSize};
+    const uint64_t count{std::min(blockSize - within, p_DataSize)};
+    std::memmove(p_Data, source + within, count);
+    p_Data += count;
+    p_Offset += count;
+    p_DataSize -= count;
   }
-
   return true;
 }
 
@@ -762,8 +631,9 @@ bool PfsFileRead(pfs_context &p_Ctx, const pfs_dinode *p_Dinode, const std::vect
  * @return true if the path is safe to use.
  */
 static bool IsPathSafe(const std::filesystem::path &p_OutputDir, const std::filesystem::path &p_RelPath, std::filesystem::path *p_OutFullPath) {
-  // Check each component individually using an algorithm to satisfy style
-  // guidelines. We treat any invalid part as cause for rejection.
+  if (p_RelPath.empty() || p_RelPath.has_root_path() || p_RelPath.string().find('\0') != std::string::npos) {
+    return false;
+  }
   bool s_Invalid = std::any_of(p_RelPath.begin(), p_RelPath.end(), [](const auto &p_Part) {
     if (p_Part == ".." || p_Part == ".") {
       return true;
@@ -806,53 +676,75 @@ static bool IsPathSafe(const std::filesystem::path &p_OutputDir, const std::file
  *
  * PFS directory entries are variable-length records packed tightly. Each entry
  * contains an inode number, an entry type, a name length, and the name itself.
- * A zero inode or zero entry_size terminates the list.
- *
- * @param p_Ctx      PFS context (currently unused but forwarded to the
- *                   callback).
- * @param p_Data     Raw directory data.
- * @param p_DataSize Length of the data buffer.
- * @param p_Callback Invoked for each entry. Return false to stop.
- * @return Number of entries parsed.
+ * A zero entry size denotes padding. Inode zero is a valid parent.
  */
-size_t PfsParseDirEntries(pfs_context &p_Ctx, const unsigned char *p_Data, uint64_t p_DataSize, PfsDirEntryCb p_Callback) {
-  UNUSED(p_Ctx);
+static bool WalkDirectory(pfs_context &ctx, const unsigned char *data, uint64_t size, const PfsDirEntryCb &callback, size_t &count) {
+  constexpr size_t prefix{offsetof(pfs_dir_entry, name)};
+  if (!data && size) {
+    return false;
+  }
+  while (size >= prefix) {
+    uint32_t fields[4]{};
+    std::memmove(fields, data, prefix);
+    const auto [ino, type, nameSize, length] = fields;
+    if (!length) {
+      return true;
+    }
+    if (length > size || length < PFS_MIN_DIR_ENTRY_SIZE || nameSize >= length - prefix || nameSize > PFS_DIR_ENTRY_NAME_MAX_SIZE || data[prefix + nameSize] || std::memchr(data + prefix, 0, nameSize)) {
+      return false;
+    }
+    ++count;
+    if (callback && !callback(ctx, ino, static_cast<pfs_entry_type>(type), std::string(reinterpret_cast<const char *>(data + prefix), nameSize))) {
+      return false;
+    }
+    data += length;
+    size -= length;
+  }
+  return !size || std::all_of(data, data + size, [](unsigned char b) { return b == 0; });
+}
 
-  if (p_DataSize <= PFS_MIN_DIR_ENTRY_SIZE) {
-    return 0;
+size_t PfsParseDirEntries(pfs_context &ctx, const unsigned char *data, uint64_t size, PfsDirEntryCb callback) {
+  size_t count{0};
+  WalkDirectory(ctx, data, size, callback, count);
+  return count;
+}
+
+static bool VisitDirectory(pfs_context &p_Ctx, uint32_t p_Ino, const PfsDirEntryCb &callback) {
+  auto &stack = p_Ctx.directory_stack;
+  if (std::find(stack.begin(), stack.end(), p_Ino) != stack.end()) {
+    LOG(ERROR) << "Cycle in PFS directory tree at inode " << p_Ino;
+    return false;
+  }
+  stack.push_back(p_Ino);
+  struct PopDirectory {
+    std::vector<uint32_t> &stack;
+    ~PopDirectory() {
+      stack.pop_back();
+    }
+  } pop{stack};
+  size_t count{0};
+  pfs_dinode s_Dinode;
+  std::memset(&s_Dinode, 0, sizeof(s_Dinode));
+
+  if (!PfsGetDinode(p_Ctx, p_Ino, &s_Dinode)) {
+    LOG(ERROR) << "Unable to get dinode for directory ino " << p_Ino;
+    return false;
   }
 
-  const unsigned char *s_Ptr{p_Data};
-  const unsigned char *s_EndPtr{p_Data + p_DataSize};
-  size_t s_Count{0};
-
-  while (s_Ptr + PFS_MIN_DIR_ENTRY_SIZE < s_EndPtr) {
-    const pfs_dir_entry *s_Entry{reinterpret_cast<const pfs_dir_entry *>(s_Ptr)};
-
-    // Terminate on zero entry_size (padding / end of directory data).
-    // Note: ino==0 is NOT a sentinel - the super root directory is inode 0, so
-    // ".." entries in the user-root validly reference ino 0.
-    if (s_Entry->entry_size == 0) {
-      break;
-    }
-
-    ++s_Count;
-
-    if (p_Callback) {
-      std::string s_Name(s_Entry->name, s_Entry->name_size);
-      bool s_Continue{p_Callback(p_Ctx, s_Entry->ino, static_cast<pfs_entry_type>(s_Entry->type), s_Name)};
-      if (!s_Continue) {
-        break;
-      }
-    }
-
-    s_Ptr += s_Entry->entry_size;
-    if (s_Ptr + PFS_MIN_DIR_ENTRY_SIZE >= s_EndPtr) {
-      break;
-    }
+  std::vector<uint64_t> s_BlockList;
+  if (!PfsGetBlockList(p_Ctx, &s_Dinode, s_BlockList)) {
+    LOG(ERROR) << "Unable to get block list for directory ino " << p_Ino;
+    return false;
   }
 
-  return s_Count;
+  uint64_t s_FileSize{s_Dinode.size};
+  std::vector<unsigned char> s_Data(s_FileSize, '\0');
+  if (!PfsFileRead(p_Ctx, &s_Dinode, s_BlockList, s_FileSize, 0, s_Data.data(), s_FileSize)) {
+    LOG(ERROR) << "Unable to read directory data for ino " << p_Ino;
+    return false;
+  }
+
+  return WalkDirectory(p_Ctx, s_Data.data(), s_FileSize, callback, count);
 }
 
 // ============================================================================
@@ -871,31 +763,10 @@ size_t PfsParseDirEntries(pfs_context &p_Ctx, const unsigned char *p_Data, uint6
  * @return true if the user root was found.
  */
 bool PfsParseSuperRootDirectory(pfs_context &p_Ctx) {
-  pfs_dinode s_Dinode;
-  std::memset(&s_Dinode, 0, sizeof(s_Dinode));
+  p_Ctx.user_root_dir_ino = 0;
+  if (!VisitDirectory(p_Ctx, p_Ctx.super_root_dir_ino, [](pfs_context &p_Ctx, uint32_t p_Ino, pfs_entry_type p_Type, const std::string &p_Name) -> bool {
 
-  if (!PfsGetDinode(p_Ctx, p_Ctx.super_root_dir_ino, &s_Dinode)) {
-    LOG(ERROR) << "Unable to get super root dir dinode";
-    return false;
-  }
-
-  std::vector<uint64_t> s_BlockList;
-  if (!PfsGetBlockList(p_Ctx, &s_Dinode, s_BlockList)) {
-    LOG(ERROR) << "Unable to get block list for super root dir";
-    return false;
-  }
-
-  uint64_t s_FileSize{s_Dinode.size};
-  std::vector<unsigned char> s_Data(s_FileSize, '\0');
-  if (!PfsFileRead(p_Ctx, &s_Dinode, s_BlockList, s_FileSize, 0, s_Data.data(), s_FileSize)) {
-    LOG(ERROR) << "Unable to read super root directory data";
-    return false;
-  }
-
-  PfsParseDirEntries(p_Ctx, s_Data.data(), s_FileSize, [](pfs_context &p_Ctx, uint32_t p_Ino, pfs_entry_type p_Type, const std::string &p_Name) -> bool {
-    UNUSED(p_Type);
-
-    if (p_Name == "uroot") {
+    if (p_Name == "uroot" && p_Type == PFS_ENTRY_DIRECTORY && p_Ino < p_Ctx.header->dinode_count) {
       p_Ctx.user_root_dir_ino = p_Ino;
       LOG(INFO) << "Found user root dir inode: " << p_Ino;
     } else if (p_Name == "blk_bitmap" || p_Name == "ino_bitmap" || p_Name == "block_addr_table" || p_Name == "flat_path_table" || p_Name == "collision_resolver") {
@@ -903,7 +774,9 @@ bool PfsParseSuperRootDirectory(pfs_context &p_Ctx) {
       VLOG(2) << "Found super root entry: " << p_Name << " (ino=" << p_Ino << ")";
     }
 
-    return true; });
+    return true; })) {
+    return false;
+  }
 
   if (p_Ctx.user_root_dir_ino == 0) {
     LOG(ERROR) << "User root directory inode not found in super root";
@@ -920,7 +793,7 @@ bool PfsParseSuperRootDirectory(pfs_context &p_Ctx) {
 /*
  * @brief Extracts a single file from the PFS image to disk.
  *
- * Reads the file in PFS_CHUNK_SIZE (64 KiB) increments to limit peak memory
+ * Reads in chunks at least one block wide to limit peak memory
  * usage, although for save files this is largely academic. Compressed files
  * use `size_uncompressed` for the output size.
  *
@@ -958,12 +831,12 @@ bool PfsExtractFile(pfs_context &p_Ctx, uint32_t p_Ino, const std::string &p_Out
     return false;
   }
 
-  std::vector<unsigned char> s_Chunk(PFS_CHUNK_SIZE, '\0');
+  std::vector<unsigned char> s_Chunk(std::min<uint64_t>(s_FileSize, std::max<size_t>(PFS_CHUNK_SIZE, p_Ctx.basic_block_size)), '\0');
   uint64_t s_Offset{0};
   uint64_t s_SizeLeft{s_FileSize};
 
   while (s_SizeLeft != 0) {
-    uint64_t s_CurSize{std::min(static_cast<uint64_t>(PFS_CHUNK_SIZE), s_SizeLeft)};
+    uint64_t s_CurSize{std::min<uint64_t>(s_Chunk.size(), s_SizeLeft)};
 
     if (!PfsFileRead(p_Ctx, &s_Dinode, s_BlockList, s_FileSize, s_Offset, s_Chunk.data(), s_CurSize)) {
       LOG(ERROR) << "Unable to read file data at offset " << Hex(s_Offset);
@@ -1004,7 +877,7 @@ bool PfsUnpackEntry(pfs_context &p_Ctx, uint32_t p_Ino, pfs_entry_type p_Type, c
   }
 
   // Reject names that embed path separators.
-  if (p_Name.find('/') != std::string::npos || p_Name.find('\\') != std::string::npos) {
+  if (p_Name.empty() || p_Name.find('\0') != std::string::npos || p_Name.find('/') != std::string::npos || p_Name.find('\\') != std::string::npos) {
     LOG(ERROR) << "Skipping entry with invalid name: " << p_Name;
     return true;
   }
@@ -1040,43 +913,10 @@ bool PfsUnpackEntry(pfs_context &p_Ctx, uint32_t p_Ino, pfs_entry_type p_Type, c
  * @brief Recursively extracts a directory and all its children.
  *
  * Reads the directory's data, parses its entries, and calls PfsUnpackEntry()
- * for each child. Failures on individual entries are logged but do not abort
- * the traversal - this maximises the number of files recovered from a
- * partially-corrupt image.
+ * for each child. Read and write failures propagate to the caller.
  */
 bool PfsUnpackDirectory(pfs_context &p_Ctx, uint32_t p_Ino, const std::string &p_ParentDir, const std::string &p_OutputDir) {
-  pfs_dinode s_Dinode;
-  std::memset(&s_Dinode, 0, sizeof(s_Dinode));
-
-  if (!PfsGetDinode(p_Ctx, p_Ino, &s_Dinode)) {
-    LOG(ERROR) << "Unable to get dinode for directory ino " << p_Ino;
-    return false;
-  }
-
-  std::vector<uint64_t> s_BlockList;
-  if (!PfsGetBlockList(p_Ctx, &s_Dinode, s_BlockList)) {
-    LOG(ERROR) << "Unable to get block list for directory ino " << p_Ino;
-    return false;
-  }
-
-  uint64_t s_FileSize{s_Dinode.size};
-  std::vector<unsigned char> s_Data(s_FileSize, '\0');
-  if (!PfsFileRead(p_Ctx, &s_Dinode, s_BlockList, s_FileSize, 0, s_Data.data(), s_FileSize)) {
-    LOG(ERROR) << "Unable to read directory data for ino " << p_Ino;
-    return false;
-  }
-
-  std::string s_ParentDir{p_ParentDir};
-  std::string s_OutputDir{p_OutputDir};
-
-  PfsParseDirEntries(p_Ctx, s_Data.data(), s_FileSize, [&s_ParentDir, &s_OutputDir](pfs_context &p_Ctx, uint32_t p_Ino, pfs_entry_type p_Type, const std::string &p_Name) -> bool {
-    if (!PfsUnpackEntry(p_Ctx, p_Ino, p_Type, p_Name, s_ParentDir, s_OutputDir)) {
-      LOG(WARNING) << "Failed to extract: " << p_Name;
-    }
-    return true; // Continue regardless of individual failures.
-  });
-
-  return true;
+  return VisitDirectory(p_Ctx, p_Ino, [&](pfs_context &ctx, uint32_t ino, pfs_entry_type type, const std::string &name) { return PfsUnpackEntry(ctx, ino, type, name, p_ParentDir, p_OutputDir); });
 }
 
 /*
@@ -1110,14 +950,18 @@ bool PfsUnpackAll(pfs_context &p_Ctx, const std::string &p_OutputDir) {
  * @return true on success.
  */
 bool PfsWriteBlocks(pfs_context &p_Ctx, uint64_t p_BlockNo, const unsigned char *p_Data, uint64_t p_BlockCount) {
-  uint64_t s_Offset{p_BlockNo << p_Ctx.basic_block_size_shift};
-  uint64_t s_DataSize{p_BlockCount << p_Ctx.basic_block_size_shift};
-
-  if (s_Offset + s_DataSize > p_Ctx.data.size()) {
-    LOG(ERROR) << "PFS write out of bounds: offset=" << Hex(s_Offset) << " size=" << Hex(s_DataSize) << " total=" << Hex(p_Ctx.data.size());
+  if (!ValidBlockRange(p_Ctx, p_BlockNo, p_BlockCount) || (p_BlockCount && !p_Data)) {
+    LOG(ERROR) << "Invalid PFS write: block=" << p_BlockNo << " count=" << p_BlockCount << " block_size=" << Hex(p_Ctx.basic_block_size) << " image_size=" << Hex(p_Ctx.data.size()) << " null_input=" << !p_Data;
     return false;
   }
-
+  if (!p_BlockCount) {
+    return true;
+  }
+  const uint64_t s_Offset{p_BlockNo * p_Ctx.basic_block_size};
+  const uint64_t s_DataSize{p_BlockCount * p_Ctx.basic_block_size};
+  if (p_Ctx.is_encrypted && (p_Ctx.encdec_sector_size != PFS_ENCDEC_SECTOR_SIZE || p_Ctx.encdec_sector_size_shift != PFS_ENCDEC_SECTOR_SIZE_SHIFT || (p_Ctx.xts_key.size() != 32 && p_Ctx.xts_key.size() != 64))) {
+    return false;
+  }
   if (p_Ctx.is_encrypted) {
     // Encrypt using AES-XTS, sector by sector.
     uint64_t s_SectorSize{p_Ctx.encdec_sector_size};
@@ -1257,7 +1101,7 @@ bool PfsPackFile(pfs_context &p_Ctx, uint32_t p_Ino, const std::string &p_InputP
     uint64_t s_CurSize{std::min(static_cast<uint64_t>(p_Ctx.basic_block_size), s_SizeLeft)};
 
     if (s_CurSize > 0) {
-      if (!s_InFile.read(reinterpret_cast<char *>(s_Block.data()), s_CurSize).good() && !s_InFile.eof()) { // Flawfinder: ignore - s_Block size is at least p_Ctx.basic_block_size, s_CurSize never exceeds that
+      if (!s_InFile.read(reinterpret_cast<char *>(s_Block.data()), s_CurSize).good()) { // Flawfinder: ignore - s_Block size is at least p_Ctx.basic_block_size, s_CurSize never exceeds that
         LOG(ERROR) << "Unable to read input file data at block " << i;
         s_InFile.close();
         return false;
@@ -1294,7 +1138,11 @@ bool PfsPackEntry(pfs_context &p_Ctx, uint32_t p_Ino, pfs_entry_type p_Type, con
   }
 
   std::string s_RelPath{p_ParentDir.empty() ? p_Name : p_ParentDir + "/" + p_Name};
-  std::string s_FullPath{p_InputDir + "/" + s_RelPath};
+  std::filesystem::path path;
+  if (p_Name.empty() || p_Name.find_first_of("/\\") != std::string::npos || p_Name.find('\0') != std::string::npos || !IsPathSafe(p_InputDir, s_RelPath, &path)) {
+    return false;
+  }
+  const std::string s_FullPath{path.string()};
 
   if (p_Type == PFS_ENTRY_DIRECTORY) {
     if (!std::filesystem::exists(s_FullPath)) {
@@ -1324,38 +1172,7 @@ bool PfsPackEntry(pfs_context &p_Ctx, uint32_t p_Ino, pfs_entry_type p_Type, con
  * that exist on disk but not in the PFS are ignored.
  */
 bool PfsPackDirectory(pfs_context &p_Ctx, uint32_t p_Ino, const std::string &p_ParentDir, const std::string &p_InputDir) {
-  pfs_dinode s_Dinode;
-  std::memset(&s_Dinode, 0, sizeof(s_Dinode));
-
-  if (!PfsGetDinode(p_Ctx, p_Ino, &s_Dinode)) {
-    LOG(ERROR) << "Unable to get dinode for directory ino " << p_Ino;
-    return false;
-  }
-
-  std::vector<uint64_t> s_BlockList;
-  if (!PfsGetBlockList(p_Ctx, &s_Dinode, s_BlockList)) {
-    LOG(ERROR) << "Unable to get block list for directory ino " << p_Ino;
-    return false;
-  }
-
-  uint64_t s_FileSize{s_Dinode.size};
-  std::vector<unsigned char> s_Data(s_FileSize, '\0');
-  if (!PfsFileRead(p_Ctx, &s_Dinode, s_BlockList, s_FileSize, 0, s_Data.data(), s_FileSize)) {
-    LOG(ERROR) << "Unable to read directory data for ino " << p_Ino;
-    return false;
-  }
-
-  std::string s_ParentDir{p_ParentDir};
-  std::string s_InputDir{p_InputDir};
-
-  PfsParseDirEntries(p_Ctx, s_Data.data(), s_FileSize, [&s_ParentDir, &s_InputDir](pfs_context &p_Ctx, uint32_t p_Ino, pfs_entry_type p_Type, const std::string &p_Name) -> bool {
-    if (!PfsPackEntry(p_Ctx, p_Ino, p_Type, p_Name, s_ParentDir, s_InputDir)) {
-      LOG(WARNING) << "Failed to pack: " << p_Name;
-    }
-    return true; // Continue regardless of individual failures.
-  });
-
-  return true;
+  return VisitDirectory(p_Ctx, p_Ino, [&](pfs_context &ctx, uint32_t ino, pfs_entry_type type, const std::string &name) { return PfsPackEntry(ctx, ino, type, name, p_ParentDir, p_InputDir); });
 }
 
 /*
@@ -1364,7 +1181,7 @@ bool PfsPackDirectory(pfs_context &p_Ctx, uint32_t p_Ino, const std::string &p_P
  * Signed PFS formats (PFS_FORMAT_32_SIGNED, PFS_FORMAT_64_SIGNED) store a per-
  * block HMAC-SHA256 digest in each block-map entry (pfs_sblock32 /
  * pfs_sblock64). This function iterates over every allocated inode, computes
- * the HMAC of each referenced encrypted data block, and writes the digest into
+ * the HMAC of each referenced plaintext data block, and writes the digest into
  * the corresponding block-map slot. It then signs the inode-table blocks
  * themselves, storing their digests in the header's super_root_dinode and in
  * the indirect block at block 1 (if present).
@@ -1384,8 +1201,8 @@ bool PfsSignAllBlocks(pfs_context &p_Ctx) {
 
   // Helper: compute HMAC-SHA256 of a block's decrypted (plaintext) data.
   // The PS4 signs the plaintext content, not the encrypted ciphertext.
-  auto ComputeBlockHmac = [&p_Ctx](uint64_t p_BlockNo, std::vector<unsigned char> &p_Digest) -> bool {
-    std::vector<unsigned char> s_PlainBlock(p_Ctx.basic_block_size, 0);
+  std::vector<unsigned char> s_PlainBlock(p_Ctx.basic_block_size);
+  auto ComputeBlockHmac = [&p_Ctx, &s_PlainBlock](uint64_t p_BlockNo, std::vector<unsigned char> &p_Digest) -> bool {
     if (!PfsReadBlocks(p_Ctx, p_BlockNo, s_PlainBlock.data(), 1)) {
       LOG(ERROR) << "Block " << p_BlockNo << " out of range for HMAC";
       return false;
@@ -1401,7 +1218,11 @@ bool PfsSignAllBlocks(pfs_context &p_Ctx) {
   //
   // Process inodes grouped by inode-table block to minimize I/O.
   uint64_t s_InodeBlockCount{p_Ctx.header->super_root_dinode.sdi64.block_count};
+  if (s_InodeBlockCount > PFS_DIRECT_BLOCK_MAX_COUNT + p_Ctx.indirect_ptrs_per_block) {
+    return false;
+  }
 
+  std::vector<unsigned char> s_InoBlock(p_Ctx.basic_block_size);
   for (uint64_t s_InoBlockIdx{0}; s_InoBlockIdx < s_InodeBlockCount; ++s_InoBlockIdx) {
     uint64_t s_InoBlockNo{0};
     if (!PfsGetBlockNoSino(p_Ctx, &p_Ctx.header->super_root_dinode, s_InoBlockIdx, &s_InoBlockNo)) {
@@ -1410,7 +1231,6 @@ bool PfsSignAllBlocks(pfs_context &p_Ctx) {
     }
 
     // Read the entire inode block (decrypted).
-    std::vector<unsigned char> s_InoBlock(p_Ctx.basic_block_size, 0);
     if (!PfsReadBlocks(p_Ctx, s_InoBlockNo, s_InoBlock.data(), 1)) {
       LOG(ERROR) << "Unable to read inode block " << s_InoBlockNo;
       return false;
@@ -1511,7 +1331,7 @@ bool PfsSignAllBlocks(pfs_context &p_Ctx) {
             return false;
           }
 
-          // Compute the HMAC of the encrypted indirect block itself.
+          // Compute the HMAC of the finalized plaintext indirect block.
           std::vector<unsigned char> s_Ind0Hmac;
           if (!ComputeBlockHmac(s_Ind0BlockNo, s_Ind0Hmac)) {
             LOG(ERROR) << "Failed to compute HMAC for indirect block " << s_Ind0BlockNo;
@@ -1604,7 +1424,7 @@ bool PfsSignAllBlocks(pfs_context &p_Ctx) {
                 return false;
               }
 
-              // Compute HMAC of the encrypted level-0 sub-block and store in L1.
+              // Compute HMAC of the finalized plaintext level-0 sub-block and store in L1.
               std::vector<unsigned char> s_SubHmac;
               if (!ComputeBlockHmac(s_SubBlockNo, s_SubHmac)) {
                 LOG(ERROR) << "Failed to compute HMAC for level-0 sub-block " << s_SubBlockNo;
@@ -1631,7 +1451,7 @@ bool PfsSignAllBlocks(pfs_context &p_Ctx) {
               return false;
             }
 
-            // Compute HMAC of the encrypted level-1 indirect block.
+            // Compute HMAC of the finalized plaintext level-1 indirect block.
             std::vector<unsigned char> s_Ind1Hmac;
             if (!ComputeBlockHmac(s_Ind1BlockNo, s_Ind1Hmac)) {
               LOG(ERROR) << "Failed to compute HMAC for level-1 indirect block " << s_Ind1BlockNo;
@@ -1664,7 +1484,7 @@ bool PfsSignAllBlocks(pfs_context &p_Ctx) {
 
   // --- Pass 2: Sign inode-table blocks and update super_root_dinode ---------
   // Now that all inode blocks have been written (with data-block digests),
-  // their encrypted ciphertext is final. Compute the HMAC of each inode block
+  // compute the HMAC of each finalized plaintext inode block
   // and store it in the header's super_root_dinode.
 
   // Direct inode blocks (first 12).
@@ -1733,7 +1553,7 @@ bool PfsSignAllBlocks(pfs_context &p_Ctx) {
       return false;
     }
 
-    // Compute the HMAC of the encrypted indirect block itself.
+    // Compute the HMAC of the finalized plaintext indirect block.
     std::vector<unsigned char> s_IndHmac;
     if (!ComputeBlockHmac(s_IndBlockNo, s_IndHmac)) {
       LOG(ERROR) << "Failed to compute HMAC for indirect block " << s_IndBlockNo;
@@ -1801,23 +1621,27 @@ static bool ScanDirectory(const std::string &p_BasePath, const std::string &p_Di
   if (p_InodeMap != nullptr && !p_InodeMap->empty()) {
     // Sort by the inode number from the map (entries not in the map go last).
     std::sort(s_Sorted.begin(), s_Sorted.end(), [&p_BasePath, &p_InodeMap](const std::filesystem::directory_entry &a, const std::filesystem::directory_entry &b) {
-      std::string s_RelA{std::filesystem::relative(a.path(), p_BasePath).string()};
-      std::string s_RelB{std::filesystem::relative(b.path(), p_BasePath).string()};
+      std::string s_RelA{a.path().lexically_relative(p_BasePath).string()};
+      std::string s_RelB{b.path().lexically_relative(p_BasePath).string()};
       auto itA{p_InodeMap->find(s_RelA)};
       auto itB{p_InodeMap->find(s_RelB)};
       uint32_t s_InoA{itA != p_InodeMap->end() ? itA->second : 0xFFFFFFFF};
       uint32_t s_InoB{itB != p_InodeMap->end() ? itB->second : 0xFFFFFFFF};
-      return s_InoA < s_InoB; });
+      return s_InoA == s_InoB ? s_RelA < s_RelB : s_InoA < s_InoB; });
   } else {
     // Default: sort alphabetically for deterministic ordering.
     std::sort(s_Sorted.begin(), s_Sorted.end(), [](const std::filesystem::directory_entry &a, const std::filesystem::directory_entry &b) { return a.path().filename().string() < b.path().filename().string(); });
   }
 
   for (std::filesystem::directory_entry &e : s_Sorted) {
+    if (e.is_symlink() || (!e.is_directory() && !e.is_regular_file())) {
+      LOG(ERROR) << "Unsupported directory entry " << e.path();
+      return false;
+    }
     PfsNewEntry s_Entry;
     s_Entry.name = e.path().filename().string();
     s_Entry.full_path = e.path().string();
-    s_Entry.rel_path = std::filesystem::relative(e.path(), p_BasePath).string();
+    s_Entry.rel_path = e.path().lexically_relative(p_BasePath).string();
     s_Entry.is_dir = e.is_directory();
     s_Entry.file_size = s_Entry.is_dir ? 0 : static_cast<uint64_t>(e.file_size());
 
@@ -1922,12 +1746,10 @@ static void SerializeDirEntry(uint32_t p_Ino, pfs_entry_type p_Type, const std::
  *
  * Includes "." and ".." entries followed by entries for each child.
  */
-static std::vector<unsigned char> BuildDirEntryData(uint32_t p_SelfIno, uint32_t p_ParentIno, const std::vector<PfsNewEntry> &p_AllEntries, const std::vector<uint32_t> &p_ChildInos) {
+static std::vector<unsigned char> BuildDirEntryData(uint32_t p_SelfIno, uint32_t p_ParentIno, const std::unordered_map<uint32_t, const PfsNewEntry *> &p_AllEntries, const std::vector<uint32_t> &p_ChildInos) {
   std::vector<unsigned char> s_Data;
 
   // The super-root directory (inode 0) does not contain "." and ".." entries.
-  // PfsParseDirEntries treats ino==0 as a sentinel (end-of-entries), so a "."
-  // entry with ino=0 would terminate parsing before "uroot" is reached.
   if (p_SelfIno != 0) {
     // "." entry
     SerializeDirEntry(p_SelfIno, PFS_ENTRY_THIS, ".", s_Data);
@@ -1937,13 +1759,8 @@ static std::vector<unsigned char> BuildDirEntryData(uint32_t p_SelfIno, uint32_t
 
   // Child entries
   for (uint32_t l_ChildIno : p_ChildInos) {
-    // Find the child entry by inode number using std::find_if rather than a
-    // manual loop.
-    std::vector<pfs::PfsNewEntry>::const_iterator it{std::find_if(p_AllEntries.begin(), p_AllEntries.end(), [l_ChildIno](const PfsNewEntry &e) { return e.ino == l_ChildIno; })};
-    if (it != p_AllEntries.end()) {
-      pfs_entry_type s_Type{it->is_dir ? PFS_ENTRY_DIRECTORY : PFS_ENTRY_FILE};
-      SerializeDirEntry(it->ino, s_Type, it->name, s_Data);
-    }
+    const auto *child = p_AllEntries.at(l_ChildIno);
+    SerializeDirEntry(child->ino, child->is_dir ? PFS_ENTRY_DIRECTORY : PFS_ENTRY_FILE, child->name, s_Data);
   }
 
   return s_Data;
@@ -1955,7 +1772,7 @@ static std::vector<unsigned char> BuildDirEntryData(uint32_t p_SelfIno, uint32_t
  */
 // Forward declaration of CreateImageFromEntries - shared core used by both
 // PfsCreateImage overloads.
-static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t s_NextIno, const std::string &p_InputDir, uint32_t p_BasicBlockSize, size_t s_DinodeStructSize, size_t s_InodesPerBlock, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, const PfsBlockLayoutMap *p_BlockLayout, PfsImageLayout *p_Layout = nullptr);
+static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t s_NextIno, uint32_t p_BasicBlockSize, size_t s_DinodeStructSize, size_t s_InodesPerBlock, pfs_format p_Format, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, const PfsBlockLayoutMap *p_BlockLayout, PfsImageLayout *p_Layout = nullptr, uint64_t *estimate = nullptr);
 
 static bool ValidateBasicBlockSize(uint32_t p_BasicBlockSize) {
   size_t s_TestBlockSize{PFS_MIN_BLOCK_SIZE};
@@ -2004,6 +1821,73 @@ static size_t BlockInfoStructSizeForFormat(pfs_format p_Format) {
   }
 }
 
+pfs_context PfsMakeContext(MappedBuffer &image) {
+  auto *header = image.size() >= sizeof(pfs_header) ? reinterpret_cast<pfs_header *>(image.data()) : nullptr;
+  return {image, header, 0, 0, 0, 0, 0, 0, PFS_FORMAT_32, false, false, 0, 0, 0, 0, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, 0};
+}
+
+bool PfsInitializeContext(pfs_context &ctx) {
+  if (!ctx.header || ctx.data.size() < sizeof(pfs_header)) {
+    LOG(ERROR) << "Missing or truncated PFS header: image_size=" << Hex(ctx.data.size());
+    return false;
+  }
+  const auto &header = *ctx.header;
+  const size_t blockSize{header.basic_block_size};
+  if (header.version != 1 || header.magic != 20130315 || !ValidateBasicBlockSize(blockSize) || ctx.data.size() % blockSize || !header.data_block_count || header.data_block_count > ctx.data.size() / blockSize || header.super_root_dir_ino >= header.dinode_count) {
+    LOG(ERROR) << "Invalid PFS header: version=" << header.version << " magic=" << Hex(header.magic) << " block_size=" << Hex(blockSize) << " blocks=" << header.data_block_count << " image_size=" << Hex(ctx.data.size()) << " super_root=" << header.super_root_dir_ino << " inodes=" << header.dinode_count;
+    return false;
+  }
+  ctx.basic_block_size = blockSize;
+  ctx.basic_block_qmask = blockSize - 1;
+  ctx.basic_block_mask = ~ctx.basic_block_qmask;
+  ctx.basic_block_size_shift = ilog2_64(blockSize);
+  ctx.encdec_sector_size = PFS_ENCDEC_SECTOR_SIZE;
+  ctx.encdec_sector_size_shift = PFS_ENCDEC_SECTOR_SIZE_SHIFT;
+  ctx.format = static_cast<pfs_format>(header.mode & PFS_MODE_FORMAT_MASK);
+  ctx.is_encrypted = (header.mode & PFS_MODE_ENCRYPTED_FLAG) != 0;
+  ctx.is_signed = (header.mode & PFS_MODE_SIGNED_FLAG) != 0;
+  ctx.dinode_struct_size = DinodeStructSizeForFormat(ctx.format);
+  ctx.block_info_struct_size = BlockInfoStructSizeForFormat(ctx.format);
+  ctx.inodes_per_block = blockSize / ctx.dinode_struct_size;
+  ctx.indirect_ptrs_per_block = blockSize / ctx.block_info_struct_size;
+  if (header.dinode_block_count > header.data_block_count || !header.dinode_block_count || header.dinode_count > header.dinode_block_count * ctx.inodes_per_block || header.super_root_dir_ino > UINT32_MAX) {
+    LOG(ERROR) << "Invalid PFS inode table: blocks=" << header.dinode_block_count << " inodes=" << header.dinode_count << " super_root=" << header.super_root_dir_ino;
+    return false;
+  }
+  const int64_t fanout{static_cast<int64_t>(ctx.indirect_ptrs_per_block)};
+  int64_t capacity{1};
+  for (auto &level : ctx.indirect_ptrs_per_block_for_level) {
+    constexpr auto limit{std::numeric_limits<int64_t>::max()};
+    capacity = capacity > limit / fanout ? limit : capacity * fanout;
+    level = capacity;
+  }
+  ctx.xts_key = ctx.enc_data_key;
+  ctx.xts_key.insert(ctx.xts_key.end(), ctx.enc_tweak_key.begin(), ctx.enc_tweak_key.end());
+  ctx.sector_scratch.resize(PFS_ENCDEC_SECTOR_SIZE);
+  ctx.dinode_scratch.resize(blockSize);
+  ctx.indirect_scratch_0.resize(blockSize);
+  ctx.indirect_scratch_1.resize(blockSize);
+  ctx.file_read_scratch.resize(blockSize);
+  ctx.super_root_dir_ino = static_cast<uint32_t>(header.super_root_dir_ino);
+  ctx.user_root_dir_ino = 0;
+  LOG(INFO) << "PFS format: " << (ctx.format == PFS_FORMAT_64 || ctx.format == PFS_FORMAT_64_SIGNED ? "64-bit" : "32-bit") << (ctx.is_signed ? " signed" : " unsigned") << " block size=" << Hex(blockSize);
+  return true;
+}
+
+static std::vector<PfsNewEntry> SystemEntries(const std::string &input) {
+  std::vector<PfsNewEntry> entries(6);
+  const char *names[]{"", "uroot", "blk_bitmap", "badblk_bitmap", "ino_bitmap", "block_addr_table"};
+  for (uint32_t i{0}; i < entries.size(); ++i) {
+    entries[i].name = names[i];
+    entries[i].ino = i;
+    entries[i].is_dir = i < 2;
+  }
+  entries[0].children = {1, 2, 3, 4, 5};
+  entries[1].full_path = input;
+  entries[1].parent_ino = 1;
+  return entries;
+}
+
 uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pfs_format p_Format) {
   if (!ValidateBasicBlockSize(p_BasicBlockSize)) {
     LOG(ERROR) << "PfsEstimateImageBlocks: unsupported basic block size: " << Hex(p_BasicBlockSize);
@@ -2026,118 +1910,24 @@ uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicB
     return 0;
   }
 
-  // Scan directory (same structure as PfsCreateImage).
-  std::vector<PfsNewEntry> s_Entries;
-  {
-    PfsNewEntry s_SuperRoot;
-    s_SuperRoot.name = "";
-    s_SuperRoot.is_dir = true;
-    s_SuperRoot.file_size = 0;
-    s_SuperRoot.ino = 0;
-    s_SuperRoot.parent_ino = 0;
-    s_SuperRoot.children.push_back(1);
-    s_Entries.push_back(std::move(s_SuperRoot));
-
-    PfsNewEntry s_UserRoot;
-    s_UserRoot.name = "uroot";
-    s_UserRoot.full_path = p_InputDir;
-    s_UserRoot.is_dir = true;
-    s_UserRoot.file_size = 0;
-    s_UserRoot.ino = 1;
-    s_UserRoot.parent_ino = 1;
-    s_Entries.push_back(std::move(s_UserRoot));
-  }
-
-  // Reserve system metadata inodes (same layout as PfsCreateImage).
-  {
-    PfsNewEntry s_BlkBitmap;
-    s_BlkBitmap.name = "blk_bitmap";
-    s_BlkBitmap.is_dir = false;
-    s_BlkBitmap.file_size = 0;
-    s_BlkBitmap.ino = 2;
-    s_BlkBitmap.parent_ino = 0;
-    s_Entries[0].children.push_back(2);
-    s_Entries.push_back(std::move(s_BlkBitmap));
-
-    PfsNewEntry s_BadBlkBitmap{};
-    s_BadBlkBitmap.name = "badblk_bitmap";
-    s_BadBlkBitmap.ino = 3;
-    s_Entries[0].children.push_back(3);
-    s_Entries.push_back(std::move(s_BadBlkBitmap));
-
-    PfsNewEntry s_InoBitmap;
-    s_InoBitmap.name = "ino_bitmap";
-    s_InoBitmap.is_dir = false;
-    s_InoBitmap.file_size = 0;
-    s_InoBitmap.ino = 4;
-    s_InoBitmap.parent_ino = 0;
-    s_Entries[0].children.push_back(4);
-    s_Entries.push_back(std::move(s_InoBitmap));
-
-    PfsNewEntry s_BlockAddrTable;
-    s_BlockAddrTable.name = "block_addr_table";
-    s_BlockAddrTable.is_dir = false;
-    s_BlockAddrTable.file_size = 0;
-    s_BlockAddrTable.ino = 5;
-    s_BlockAddrTable.parent_ino = 0;
-    s_Entries[0].children.push_back(5);
-    s_Entries.push_back(std::move(s_BlockAddrTable));
-  }
-
+  auto s_Entries = SystemEntries(p_InputDir);
   uint32_t s_NextIno{6}; // Start user inodes after system metadata
   if (!ScanDirectory(p_InputDir, p_InputDir, 1, 1, s_NextIno, s_Entries)) {
     LOG(ERROR) << "PfsEstimateImageBlocks: failed to scan input directory";
     return 0;
   }
 
-  uint32_t s_TotalInodes{s_NextIno};
-  // Apply the same minimum inode count as PfsCreateImage (save-data formats only).
-  bool s_IsSaveFormat{p_Format == PFS_FORMAT_32_SIGNED || p_Format == PFS_FORMAT_64_SIGNED};
-  if (s_IsSaveFormat && s_TotalInodes < PFS_SAVE_MIN_DINODE_COUNT) {
-    s_TotalInodes = PFS_SAVE_MIN_DINODE_COUNT;
-  }
-  uint64_t s_InodeBlockCount{(s_TotalInodes + s_InodesPerBlock - 1) / s_InodesPerBlock};
-
-  size_t s_BlockInfoStructSize{BlockInfoStructSizeForFormat(p_Format)};
-  if (s_BlockInfoStructSize == 0) {
+  std::vector<unsigned char> unused;
+  uint64_t estimate{0};
+  if (!CreateImageFromEntries(s_Entries, s_NextIno, p_BasicBlockSize, s_DinodeStructSize, s_InodesPerBlock, p_Format, 0, {}, 0, unused, nullptr, nullptr, &estimate)) {
     return 0;
   }
-  size_t s_PtrsPerIndirectBlock{p_BasicBlockSize / s_BlockInfoStructSize};
-
-  // Compute data blocks + indirect blocks for each entry.
-  uint64_t s_TotalDataBlocks{0};
-  uint64_t s_IndirectBlocksNeeded{0};
-  for (const PfsNewEntry &e : s_Entries) {
-    uint64_t s_Size{0};
-    if (e.is_dir) {
-      std::vector<unsigned char> s_DirData{BuildDirEntryData(e.ino, e.parent_ino, s_Entries, e.children)};
-      s_Size = s_DirData.size();
-    } else {
-      s_Size = e.file_size;
-    }
-    uint64_t s_BlockCount{(s_Size + p_BasicBlockSize - 1) / p_BasicBlockSize};
-    if (s_BlockCount == 0) {
-      s_BlockCount = 1;
-    }
-    s_TotalDataBlocks += s_BlockCount;
-    if (s_BlockCount > PFS_DIRECT_BLOCK_MAX_COUNT) {
-      uint64_t s_Overflow{s_BlockCount - PFS_DIRECT_BLOCK_MAX_COUNT};
-      uint64_t s_Level0{(s_Overflow + s_PtrsPerIndirectBlock - 1) / s_PtrsPerIndirectBlock};
-      if (s_Level0 == 1) {
-        s_IndirectBlocksNeeded += 1;
-      } else {
-        s_IndirectBlocksNeeded += s_Level0 + 1;
-      }
-    }
-  }
-  s_TotalDataBlocks += s_IndirectBlocksNeeded;
-
-  // Include the primary header, super-root indirect block and any backup.
-  const bool s_HasBackup{p_Format == PFS_FORMAT_32_SIGNED && p_BasicBlockSize == 0x8000};
-  return 2 + s_InodeBlockCount + s_TotalDataBlocks + s_HasBackup;
+  return estimate;
 }
 
 bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, PfsImageLayout *p_Layout) {
+  UNUSED(p_IsEncrypted); // Output encryption is applied after building the image.
+  UNUSED(p_IsSigned);    // The format selects the on-disk inode type.
   // --- Validate basic block size --------------------------------------------
   if (!ValidateBasicBlockSize(p_BasicBlockSize)) {
     LOG(ERROR) << "Unsupported basic block size: " << Hex(p_BasicBlockSize);
@@ -2166,90 +1956,14 @@ bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pf
     return false;
   }
 
-  // --- Scan the input directory ---------------------------------------------
-  // Inode 0 = super-root dir, Inode 1 = uroot
-  std::vector<PfsNewEntry> s_Entries;
-
-  // Reserve inode 0 (super-root) and inode 1 (uroot).
-  {
-    PfsNewEntry s_SuperRoot;
-    s_SuperRoot.name = "";
-    s_SuperRoot.is_dir = true;
-    s_SuperRoot.file_size = 0;
-    s_SuperRoot.ino = 0;
-    s_SuperRoot.parent_ino = 0;
-    s_SuperRoot.children.push_back(1); // uroot
-    s_Entries.push_back(std::move(s_SuperRoot));
-
-    PfsNewEntry s_UserRoot;
-    s_UserRoot.name = "uroot";
-    s_UserRoot.full_path = p_InputDir;
-    s_UserRoot.is_dir = true;
-    s_UserRoot.file_size = 0;
-    s_UserRoot.ino = 1;
-    // The user root's ".." points to itself (ino 1) because it is the top of
-    // the user-visible directory tree.
-    s_UserRoot.parent_ino = 1;
-    s_Entries.push_back(std::move(s_UserRoot));
-  }
-
-  // Reserve inodes for PFS system metadata entries. These must appear in the
-  // super-root directory for the PS4 to accept the image on import. The PS4
-  // kernel also allocates inode 3 as a duplicate of the block bitmap; it is
-  // populated with the same data as inode 2 but is NOT added to any directory
-  // listing.
-  {
-    PfsNewEntry s_BlkBitmap;
-    s_BlkBitmap.name = "blk_bitmap";
-    s_BlkBitmap.is_dir = false;
-    s_BlkBitmap.file_size = 0; // Computed after layout is finalized
-    s_BlkBitmap.ino = 2;
-    s_BlkBitmap.parent_ino = 0;
-    s_Entries[0].children.push_back(2);
-    s_Entries.push_back(std::move(s_BlkBitmap));
-
-    // Inode 3: badblk_bitmap - a duplicate of blk_bitmap with its own
-    // directory entry in the super root. The PS4 kernel always creates this
-    // entry at inode 3.
-    PfsNewEntry s_BlkBitmapDup;
-    s_BlkBitmapDup.name = "badblk_bitmap";
-    s_BlkBitmapDup.is_dir = false;
-    s_BlkBitmapDup.file_size = 0;
-    s_BlkBitmapDup.ino = 3;
-    s_BlkBitmapDup.parent_ino = 0;
-    s_Entries[0].children.push_back(3);
-    s_Entries.push_back(std::move(s_BlkBitmapDup));
-
-    PfsNewEntry s_InoBitmap;
-    s_InoBitmap.name = "ino_bitmap";
-    s_InoBitmap.is_dir = false;
-    s_InoBitmap.file_size = 0;
-    s_InoBitmap.ino = 4;
-    s_InoBitmap.parent_ino = 0;
-    s_Entries[0].children.push_back(4);
-    s_Entries.push_back(std::move(s_InoBitmap));
-
-    PfsNewEntry s_BlockAddrTable;
-    s_BlockAddrTable.name = "block_addr_table";
-    s_BlockAddrTable.is_dir = false;
-    s_BlockAddrTable.file_size = 0;
-    s_BlockAddrTable.ino = 5;
-    s_BlockAddrTable.parent_ino = 0;
-    s_Entries[0].children.push_back(5);
-    s_Entries.push_back(std::move(s_BlockAddrTable));
-  }
-
+  auto s_Entries = SystemEntries(p_InputDir);
   uint32_t s_NextIno{6}; // Start user inodes after system metadata
   if (!ScanDirectory(p_InputDir, p_InputDir, 1, 1, s_NextIno, s_Entries)) {
     LOG(ERROR) << "Failed to scan input directory";
     return false;
   }
 
-  // Apply custom directory child ordering if provided by the caller through
-  // the overloaded version. This is handled inside ScanDirectory when the maps
-  // are passed.
-
-  return CreateImageFromEntries(s_Entries, s_NextIno, p_InputDir, p_BasicBlockSize, s_DinodeStructSize, s_InodesPerBlock, p_Format, p_IsEncrypted, p_IsSigned, p_SdKeyVer, p_CryptSeed, p_NumBlocks, p_ImageData, nullptr, p_Layout);
+  return CreateImageFromEntries(s_Entries, s_NextIno, p_BasicBlockSize, s_DinodeStructSize, s_InodesPerBlock, p_Format, p_SdKeyVer, p_CryptSeed, p_NumBlocks, p_ImageData, nullptr, p_Layout);
 }
 
 /*
@@ -2261,8 +1975,7 @@ bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pf
  * already include system entries (ino 0-5) and all user entries with their
  * inode numbers and children lists properly set.
  */
-static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t s_NextIno, const std::string &p_InputDir, uint32_t p_BasicBlockSize, size_t s_DinodeStructSize, size_t s_InodesPerBlock, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, const PfsBlockLayoutMap *p_BlockLayout, PfsImageLayout *p_Layout) {
-  UNUSED(p_InputDir); // Files are read via PfsNewEntry::full_path.
+static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t s_NextIno, uint32_t p_BasicBlockSize, size_t s_DinodeStructSize, size_t s_InodesPerBlock, pfs_format p_Format, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, const PfsBlockLayoutMap *p_BlockLayout, PfsImageLayout *p_Layout, uint64_t *estimate) {
 
   uint32_t s_TotalInodes{s_NextIno};
 
@@ -2289,49 +2002,24 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
   }
   size_t s_PtrsPerIndirectBlock{p_BasicBlockSize / s_BlockInfoStructSize};
 
+  if (s_InodeBlockCount > PFS_DIRECT_BLOCK_MAX_COUNT + s_PtrsPerIndirectBlock) {
+    LOG(ERROR) << "Inode table exceeds the supported single indirect block";
+    return false;
+  }
+
   // The PS4 kernel reserves 1 block between the header and the inode table for
   // the super_root_dinode's indirect block pointers. This block lives at
   // physical block 1 and is referenced from indirect_blocks[0] in the header's
   // super_root_dinode. The inode table then starts at block 2.
-  uint32_t s_Nbackup{1};
   uint64_t s_FirstInodeBlock{2}; // Block 1 holds indirect pointers, independently of nbackup.
   uint64_t s_FirstDataBlock{s_FirstInodeBlock + s_InodeBlockCount};
 
-  // --- Pre-size system metadata entries -------------------------------------
-  // The metadata files' content depends on total_blocks, which we haven't
-  // computed yet. Estimate a conservative upper bound so the DataBlockAlloc
-  // loop allocates enough blocks. After the final layout is known, metadata
-  // content is generated using the actual total_blocks and the allocation
-  // sizes are corrected.
-  {
-    uint64_t s_PrelimDataBlocks{0};
-    for (const PfsNewEntry &e : s_Entries) {
-      uint64_t bc{1}; // At least 1 block per entry
-      if (!e.is_dir && e.file_size > 0) {
-        bc = (e.file_size + p_BasicBlockSize - 1) / p_BasicBlockSize;
-      }
-      s_PrelimDataBlocks += bc;
-    }
-    uint64_t s_PrelimTotal{s_FirstDataBlock + s_PrelimDataBlocks};
-    // Apply the same minimum / padding that will be used later.
-    s_PrelimTotal = std::max<uint64_t>(s_PrelimTotal, std::max<uint64_t>(96, static_cast<uint64_t>(p_NumBlocks)));
-    // Add a generous margin to cover indirect blocks and growth.
-    s_PrelimTotal += s_PrelimTotal / 8 + 16;
-
-    bool s_Is64{p_Format == PFS_FORMAT_64 || p_Format == PFS_FORMAT_64_SIGNED};
-    size_t s_BatEntrySize{s_Is64 ? 8u : 4u};
-    for (PfsNewEntry &e : s_Entries) {
-      if (e.ino == 2 || e.ino == 3) {
-        // blk_bitmap and its duplicate (ino 3)
-        e.file_size = (s_PrelimTotal + 7) / 8;
-      } else if (e.ino == 4) {
-        e.file_size = (static_cast<uint64_t>(s_TotalInodes) + 7) / 8;
-      } else if (e.ino == 5) {
-        e.file_size = s_PrelimTotal * s_BatEntrySize;
-      }
+  std::unordered_map<uint32_t, const PfsNewEntry *> entriesByIno;
+  for (const auto &entry : s_Entries) {
+    if (entry.ino >= s_NextIno || !entriesByIno.emplace(entry.ino, &entry).second) {
+      return false;
     }
   }
-
   // Compute data blocks needed for directory entries and file content. We need
   // to build directory entry data for each directory to know its size. Entries
   // requiring more than PFS_DIRECT_BLOCK_MAX_COUNT data blocks must use
@@ -2357,7 +2045,7 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
     if (e.is_dir) {
       // Build the directory entry data to compute its size; cache the result
       // so we don't have to rebuild it during the write pass.
-      std::vector<unsigned char> s_DirData{BuildDirEntryData(e.ino, e.parent_ino, s_Entries, e.children)};
+      std::vector<unsigned char> s_DirData{BuildDirEntryData(e.ino, e.parent_ino, entriesByIno, e.children)};
       uint64_t s_BlockCount{(s_DirData.size() + p_BasicBlockSize - 1) / p_BasicBlockSize};
       if (s_BlockCount == 0) {
         s_BlockCount = 1; // At least one block for an empty directory
@@ -2400,158 +2088,105 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
       return pa < pb;
     return a.ino < b.ino; });
 
-  // Validate that no entry exceeds the maximum capacity we can support with
-  // the current implementation (double indirection at most). We still locate
-  // the first offending allocation so we can report an inode number in the
-  // error message.
-  {
-    uint64_t s_MaxSingle{PFS_DIRECT_BLOCK_MAX_COUNT + s_PtrsPerIndirectBlock};
-    uint64_t s_MaxDouble{s_MaxSingle + s_PtrsPerIndirectBlock * s_PtrsPerIndirectBlock};
-    std::vector<DataBlockAlloc>::iterator s_Bad{std::find_if(s_DataAllocs.begin(), s_DataAllocs.end(), [s_MaxDouble](const DataBlockAlloc &a) { return a.block_count > s_MaxDouble; })};
-    if (s_Bad != s_DataAllocs.end()) {
-      LOG(ERROR) << "Entry with inode " << s_Bad->ino << " requires " << s_Bad->block_count << " blocks (max " << s_MaxDouble << " supported with double indirection)";
+  // A double-indirect inode uses one standalone leaf, then a parent
+  // pointing to the remaining leaves.
+  const auto indirectCount = [&](uint64_t count) -> uint64_t {
+    if (count <= PFS_DIRECT_BLOCK_MAX_COUNT) {
+      return 0;
+    }
+    const auto leaves = 1 + (count - PFS_DIRECT_BLOCK_MAX_COUNT - 1) / s_PtrsPerIndirectBlock;
+    return leaves + (leaves > 1); };
+  const bool hasBackup{!p_BlockLayout && p_Format == PFS_FORMAT_32_SIGNED && p_BasicBlockSize == 0x8000};
+  const uint64_t minBlocks{std::max<uint64_t>(96, p_NumBlocks)};
+  const uint64_t maxBlocks{p_ImageData.max_size() / p_BasicBlockSize};
+  const uint64_t maxFileBlocks{PFS_DIRECT_BLOCK_MAX_COUNT + s_PtrsPerIndirectBlock + s_PtrsPerIndirectBlock * s_PtrsPerIndirectBlock};
+  const uint64_t batWidth{p_Format == PFS_FORMAT_64 || p_Format == PFS_FORMAT_64_SIGNED ? 8u : 4u};
+
+  // Validate caller-owned ranges before sizing or touching the image.
+  uint64_t firstFree{s_FirstDataBlock};
+  std::unordered_set<uint64_t> assigned;
+  if (p_BlockLayout) {
+    for (const auto &[ino, layout] : *p_BlockLayout) {
+      if (!entriesByIno.count(ino)) {
+        return false;
+      }
+      for (const auto *list : {&layout.data_blocks, &layout.indirect_blocks}) {
+        for (uint64_t block : *list) {
+          if (block < s_FirstDataBlock || block >= maxBlocks || !assigned.insert(block).second) {
+            LOG(ERROR) << "Invalid or overlapping explicit block " << block;
+            return false;
+          }
+          firstFree = std::max(firstFree, block + 1);
+        }
+      }
+    }
+  }
+
+  // The bitmaps and address table describe their own blocks. Iterate until
+  // their sizes stabilize instead of reserving an arbitrary growth margin.
+  uint64_t s_TotalBlocks{std::max(minBlocks, firstFree)};
+  uint64_t s_UsedBlocks{0};
+  for (;;) {
+    s_UsedBlocks = firstFree;
+    for (auto &a : s_DataAllocs) {
+      if (a.ino >= 2 && a.ino <= 5) {
+        const uint64_t bytes{a.ino == 5 ? s_TotalBlocks * batWidth : a.ino == 4 ? (uint64_t{s_TotalInodes} + 7) / 8 : (s_TotalBlocks + 7) / 8};
+        a.block_count = 1 + (bytes - 1) / p_BasicBlockSize;
+      }
+      if (a.block_count > maxFileBlocks) {
+        LOG(ERROR) << "PFS inode " << a.ino << " requires " << a.block_count << " blocks, exceeding the double-indirect limit of " << maxFileBlocks;
+        return false;
+      }
+      if (!p_BlockLayout || !p_BlockLayout->count(a.ino)) {
+        s_UsedBlocks += a.block_count + indirectCount(a.block_count);
+      }
+    }
+    if (s_UsedBlocks > maxBlocks - hasBackup) {
       return false;
     }
+    const uint64_t required{std::max(minBlocks, s_UsedBlocks + hasBackup)};
+    if (required == s_TotalBlocks) {
+      break;
+    }
+    s_TotalBlocks = required;
   }
-
-  // Total data blocks needed (including all indirect blocks required by
-  // entries that overflow the direct block array). The calculation mirrors the
-  // logic used later when the indirect blocks are assigned.
-  uint64_t s_TotalDataBlocks{0};
-  uint64_t s_IndirectBlocksNeeded{0};
-
-  if (p_BlockLayout != nullptr) {
-    // ---- Explicit block layout: assign from the provided map ---------------
-    // Compute total blocks from the explicit layout. We need to find the
-    // highest block number used by any inode to determine s_TotalBlocks.
-    uint64_t s_MaxBlock{s_FirstDataBlock};
-    for (DataBlockAlloc &a : s_DataAllocs) {
-      auto it{p_BlockLayout->find(a.ino)};
-      if (it != p_BlockLayout->end()) {
-        const PfsExplicitBlockLayout &lay{it->second};
-        a.explicit_data_blocks = lay.data_blocks;
-        a.indirect_blocks = lay.indirect_blocks;
-        a.first_block = lay.data_blocks.empty() ? 0 : lay.data_blocks.front();
-        for (uint64_t b : lay.data_blocks) {
-          if (b + 1 > s_MaxBlock)
-            s_MaxBlock = b + 1;
-        }
-        for (uint64_t b : lay.indirect_blocks) {
-          if (b + 1 > s_MaxBlock)
-            s_MaxBlock = b + 1;
-        }
-        s_TotalDataBlocks += a.block_count;
-        s_IndirectBlocksNeeded += lay.indirect_blocks.size();
-      } else {
-        // No explicit layout for this inode - it will get a contiguous
-        // allocation starting after all explicit blocks. For now, just track
-        // its block count.
-        s_TotalDataBlocks += a.block_count;
-        if (a.block_count > PFS_DIRECT_BLOCK_MAX_COUNT) {
-          uint64_t overflow{a.block_count - PFS_DIRECT_BLOCK_MAX_COUNT};
-          uint64_t level0{(overflow + s_PtrsPerIndirectBlock - 1) / s_PtrsPerIndirectBlock};
-          s_IndirectBlocksNeeded += (level0 == 1) ? 1 : (level0 + 1);
-        }
-      }
-    }
-    s_TotalDataBlocks += s_IndirectBlocksNeeded;
-  } else {
-    // ---- Default: compute sequential block allocation ----------------------
-    for (const DataBlockAlloc &a : s_DataAllocs) {
-      s_TotalDataBlocks += a.block_count;
-      if (a.block_count > PFS_DIRECT_BLOCK_MAX_COUNT) {
-        uint64_t overflow{a.block_count - PFS_DIRECT_BLOCK_MAX_COUNT};
-        uint64_t level0{(overflow + s_PtrsPerIndirectBlock - 1) / s_PtrsPerIndirectBlock};
-        if (level0 == 1) {
-          s_IndirectBlocksNeeded += 1;
-        } else {
-          s_IndirectBlocksNeeded += level0;
-          s_IndirectBlocksNeeded += 1;
-        }
-      }
-    }
-    s_TotalDataBlocks += s_IndirectBlocksNeeded;
+  if (estimate) {
+    *estimate = s_UsedBlocks + hasBackup;
+    return true;
   }
-
-  // Sequential layout before inserting the backup header:
-  // Block 0:                                 Header block
-  // Block 1:                                 Indirect block for super_root_dinode
-  // Blocks 2 .. (1 + s_InodeBlockCount):     Inode table blocks
-  // Blocks (2 + s_InodeBlockCount) .. N:     Data blocks + indirect blocks
-  uint64_t s_TotalBlocks{s_FirstDataBlock + s_TotalDataBlocks};
-
-  if (p_BlockLayout == nullptr) {
-    // Assign data block ranges. Data blocks are laid out first; any indirect
-    // blocks reserved for an entry are placed immediately afterwards. The
-    // indirect_blocks vector in each allocation is populated with the physical
-    // block numbers of those pointer blocks in order (all level-0 blocks
-    // followed by a single level-1 block if double indirection is used).
-    uint64_t s_CurDataBlock{s_FirstDataBlock};
-    for (DataBlockAlloc &a : s_DataAllocs) {
-      a.first_block = s_CurDataBlock;
-      s_CurDataBlock += a.block_count;
-      if (a.block_count > PFS_DIRECT_BLOCK_MAX_COUNT) {
-        uint64_t overflow{a.block_count - PFS_DIRECT_BLOCK_MAX_COUNT};
-        uint64_t level0{(overflow + s_PtrsPerIndirectBlock - 1) / s_PtrsPerIndirectBlock};
-        if (level0 == 1) {
-          // Allocate a single level-0 block
-          a.indirect_blocks.push_back(s_CurDataBlock);
-          ++s_CurDataBlock;
-        } else {
-          // Allocate the necessary level-0 blocks...
-          for (uint64_t i{0}; i < level0; ++i) {
-            a.indirect_blocks.push_back(s_CurDataBlock);
-            ++s_CurDataBlock;
-          }
-          // ... and a level-1 block after them
-          a.indirect_blocks.push_back(s_CurDataBlock);
-          ++s_CurDataBlock;
-        }
-      }
-    }
+  LOG(INFO) << "PFS create: inode blocks=" << s_InodeBlockCount << " total blocks=" << s_TotalBlocks << " block size=" << Hex(p_BasicBlockSize);
+  if (firstFree > s_FirstDataBlock) {
+    LOG(INFO) << "PFS create: explicit layout extends through block " << firstFree - 1;
   }
-
-  LOG(INFO) << "PFS create: inode blocks=" << s_InodeBlockCount << " data blocks=" << s_TotalDataBlocks << " total blocks=" << s_TotalBlocks;
-
-  // Save the actual used block count before padding. The block bitmap should
-  // only mark the actually-used blocks to match the PS4 kernel. When an
-  // explicit block layout is provided, compute the used count from the highest
-  // physical block referenced (there may be gap blocks that inflate the range
-  // beyond the simple sum).
-  uint64_t s_UsedBlocks{s_TotalBlocks};
-  if (p_BlockLayout != nullptr) {
-    uint64_t s_MaxBlock{0};
-    for (const auto &[ino, layout] : *p_BlockLayout) {
-      for (uint64_t blk : layout.data_blocks) {
-        if (blk + 1 > s_MaxBlock)
-          s_MaxBlock = blk + 1;
-      }
-      for (uint64_t blk : layout.indirect_blocks) {
-        if (blk + 1 > s_MaxBlock)
-          s_MaxBlock = blk + 1;
-      }
-    }
-    if (s_MaxBlock > s_UsedBlocks) {
-      LOG(INFO) << "PFS create: explicit layout extends used blocks from " << s_UsedBlocks << " to " << s_MaxBlock;
-      s_UsedBlocks = s_MaxBlock;
-      s_TotalBlocks = s_MaxBlock; // Also update total before padding
-    }
+  if (s_TotalBlocks > s_UsedBlocks + hasBackup) {
+    LOG(INFO) << "PFS create: padding image from " << s_UsedBlocks + hasBackup << " to " << s_TotalBlocks << " blocks";
   }
-
-  // Apply caller-requested minimum block count. Hard floor is 96 blocks.
-  {
-    uint64_t s_MinBlocks{std::max<uint64_t>(96, static_cast<uint64_t>(p_NumBlocks))};
-    if (s_TotalBlocks < s_MinBlocks) {
-      LOG(INFO) << "PFS create: padding image from " << s_TotalBlocks << " to " << s_MinBlocks << " blocks (requested minimum)";
-      s_TotalBlocks = s_MinBlocks;
+  uint64_t cursor{firstFree};
+  for (auto &a : s_DataAllocs) {
+    if (p_BlockLayout && p_BlockLayout->count(a.ino)) {
+      const auto &layout = p_BlockLayout->at(a.ino);
+      if (layout.data_blocks.size() != a.block_count || layout.indirect_blocks.size() != indirectCount(a.block_count)) {
+        LOG(ERROR) << "Explicit block count mismatch for inode " << a.ino;
+        return false;
+      }
+      a.first_block = layout.data_blocks.front();
+      a.explicit_data_blocks = layout.data_blocks;
+      a.indirect_blocks = layout.indirect_blocks;
+      continue;
+    }
+    a.first_block = cursor;
+    cursor += a.block_count;
+    const auto count = indirectCount(a.block_count);
+    for (uint64_t i{0}; i < count; ++i) {
+      a.indirect_blocks.push_back(cursor++);
     }
   }
 
   // Signed-32 saves with 32 KiB blocks use ceil(total / 2) + 15.
   uint64_t s_BackupBlock{0};
-  if (p_BlockLayout == nullptr && p_Format == PFS_FORMAT_32_SIGNED && p_BasicBlockSize == 0x8000) {
-    s_TotalBlocks = std::max(s_TotalBlocks, s_UsedBlocks + 1);
+  if (hasBackup) {
     s_BackupBlock = (s_TotalBlocks + 1) / 2 + 15;
+    LOG(INFO) << "PFS create: backup header at block " << s_BackupBlock;
     if (s_BackupBlock < s_FirstDataBlock) {
       LOG(ERROR) << "PFS backup overlaps inode table";
       return false;
@@ -2581,9 +2216,6 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
   }
 
   // --- Generate PFS system metadata content ---------------------------------
-  // The metadata files' content depends on the final block / inode counts,
-  // which are now known. Each metadata file must fit in a single data block;
-  // an error is raised if it does not.
   {
     // dinode_count is the number of pre-allocated inodes (with the
     // PFS_SAVE_MIN_DINODE_COUNT minimum applied), matching the PS4 kernel's
@@ -2596,12 +2228,20 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
     // ordering: bit 7 = first block in each byte.
     size_t s_BlkBitmapSize{(static_cast<size_t>(s_TotalBlocks) + 7) / 8};
     std::vector<unsigned char> s_BlkBitmapData(s_BlkBitmapSize, 0);
-    for (uint64_t i{0}; i < s_UsedBlocks; ++i) {
-      s_BlkBitmapData[i / 8] |= static_cast<unsigned char>(1u << (7 - (i % 8)));
+    auto mark = [&](uint64_t block) { s_BlkBitmapData[block / 8] |= static_cast<unsigned char>(0x80u >> (block % 8)); };
+    for (uint64_t i{0}; i < s_FirstDataBlock; ++i) {
+      mark(i);
     }
-
-    if (s_BackupBlock != 0) {
-      s_BlkBitmapData[s_BackupBlock / 8] |= static_cast<unsigned char>(1u << (7 - (s_BackupBlock % 8)));
+    for (const auto &a : s_DataAllocs) {
+      for (uint64_t i{0}; i < a.block_count; ++i) {
+        mark(a.explicit_data_blocks.empty() ? a.first_block + i : a.explicit_data_blocks[i]);
+      }
+      for (const auto block : a.indirect_blocks) {
+        mark(block);
+      }
+    }
+    if (s_BackupBlock) {
+      mark(s_BackupBlock);
     }
 
     // badblk_bitmap: marks bad blocks. For a freshly-created save there are no
@@ -2613,7 +2253,8 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
     // MSB-first bit ordering.
     size_t s_InoBitmapSize{(static_cast<size_t>(s_DinodeCount) + 7) / 8};
     std::vector<unsigned char> s_InoBitmapData(s_InoBitmapSize, 0);
-    for (uint64_t i{0}; i < s_NextIno; ++i) {
+    for (const auto &entry : s_Entries) {
+      const auto i = entry.ino;
       s_InoBitmapData[i / 8] |= static_cast<unsigned char>(1u << (7 - (i % 8)));
     }
 
@@ -2740,11 +2381,11 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
     for (DataBlockAlloc &a : s_DataAllocs) {
       if (a.ino == 2) {
         a.size = s_BlkBitmapSize;
-        a.dir_data = s_BlkBitmapData; // copy (ino 3 also needs this data)
+        a.dir_data = std::move(s_BlkBitmapData);
       } else if (a.ino == 3) {
         // Bad-block bitmap: all zeros (no bad blocks)
         a.size = s_BlkBitmapSize;
-        a.dir_data = s_BadBlkBitmapData;
+        a.dir_data = std::move(s_BadBlkBitmapData);
       } else if (a.ino == 4) {
         a.size = s_InoBitmapSize;
         a.dir_data = std::move(s_InoBitmapData);
@@ -2763,8 +2404,7 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
   pfs_header *s_Header{reinterpret_cast<pfs_header *>(p_ImageData.data())};
 
   s_Header->version = 1;
-  // PFS magic: 0x0B2A330100000000 byte-swapped
-  s_Header->magic = __builtin_bswap64(0x0B2A330100000000);
+  s_Header->magic = 20130315;
   // The PS4 kernel zeroes both id words in save-data images.
   s_Header->id[0] = 0;
   s_Header->id[1] = 0;
@@ -2777,12 +2417,10 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
   // flag is added later by Encrypt() after it encrypts all data blocks in-
   // place.
   uint16_t s_Mode{static_cast<uint16_t>(static_cast<uint16_t>(p_Format) | PFS_MODE_UNK_ALWAYS_SET)};
-  (void)p_IsEncrypted; // Encrypted flag is deferred to Encrypt().
-  (void)p_IsSigned;    // Signed flag is already encoded in the format value.
   s_Header->mode = s_Mode;
   s_Header->unk = 0;
   s_Header->basic_block_size = p_BasicBlockSize;
-  s_Header->nbackup = s_Nbackup;
+  s_Header->nbackup = s_BackupBlock ? 1 : 0;
   s_Header->nblock = 1; // Per spec (psdevwiki, LibOrbisPkg) nblock is always 1.
   s_Header->dinode_count = s_TotalInodes;
   s_Header->data_block_count = s_TotalBlocks; // Total blocks including header
@@ -2816,10 +2454,6 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
   if (s_InodeBlockCount > PFS_DIRECT_BLOCK_MAX_COUNT) {
     // The indirect block lives at block 1.
     s_Header->super_root_dinode.sdi64.indirect_blocks[0].block_no = 1;
-
-    // Write the indirect block content: it contains pfs_sblock64 entries for
-    // each overflow inode block (blocks 14..N). This block will be written
-    // after image allocation below.
   }
 
   // --- Write the super_root_dinode indirect block at block 1 ----------------
@@ -2851,15 +2485,14 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
     }
   }
 
+  std::unordered_map<uint32_t, const DataBlockAlloc *> allocations;
+  for (const auto &a : s_DataAllocs) {
+    allocations.emplace(a.ino, &a);
+  }
+
   // --- Write inodes into the inode table blocks -----------------------------
   for (const pfs::PfsNewEntry &e : s_Entries) {
-    // Find the data allocation for this entry using std::find_if.
-    std::vector<DataBlockAlloc>::iterator it{std::find_if(s_DataAllocs.begin(), s_DataAllocs.end(), [&e](const DataBlockAlloc &a) { return a.ino == e.ino; })};
-    if (it == s_DataAllocs.end()) {
-      LOG(ERROR) << "No data allocation found for inode " << e.ino;
-      return false;
-    }
-    const DataBlockAlloc *s_Alloc{&*it};
+    const auto *s_Alloc = allocations.at(e.ino);
 
     // Compute where this inode lives in the image.
     size_t s_InodeBlockIdx{e.ino / s_InodesPerBlock};
@@ -2896,18 +2529,14 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
           ++s_ChildDirs;
         }
         for (uint32_t child_ino : e.children) {
-          for (const PfsNewEntry &ce : s_Entries) {
-            if (ce.ino == child_ino && ce.is_dir) {
-              ++s_ChildDirs;
-              break;
-            }
+          if (entriesByIno.at(child_ino)->is_dir) {
+            ++s_ChildDirs;
           }
         }
         s_Dinode->link_count = s_ChildDirs;
       }
     } else {
-      // The PS4 kernel assigns mode 0770 (0x1f8) to the keystone file and 0775
-      // (0x1fd) to all other user files. // TODO: Does it?
+      // Keep the existing keystone permission convention.
       uint16_t s_FilePerms{s_PermBits};
       if (!s_IsSystem && e.name == "keystone") {
         s_FilePerms = 0770;
@@ -3124,56 +2753,19 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
     }
   }
 
-  // --- Write directory entry data into data blocks --------------------------
-  for (const pfs::PfsNewEntry &e : s_Entries) {
-    if (!e.is_dir) {
-      continue;
-    }
-
-    // Find the data allocation for this directory with find_if.
-    std::vector<DataBlockAlloc>::iterator it{std::find_if(s_DataAllocs.begin(), s_DataAllocs.end(), [&e](const DataBlockAlloc &a) { return a.ino == e.ino; })};
-    if (it == s_DataAllocs.end()) {
-      continue;
-    }
-    const DataBlockAlloc *s_Alloc{&*it};
-
-    // Use the cached directory entry data from the size-computation pass.
-    const std::vector<unsigned char> &s_DirData{s_Alloc->dir_data};
-    for (size_t off{0}; off < s_DirData.size(); off += p_BasicBlockSize) {
-      const size_t index{off / p_BasicBlockSize};
-      if (!s_Alloc->explicit_data_blocks.empty() && index >= s_Alloc->explicit_data_blocks.size()) {
-        return false;
+  // Directories, bitmaps and address tables can also span disjoint blocks.
+  for (const auto &e : s_Entries) {
+    const auto *s_Alloc = allocations.at(e.ino);
+    if (e.is_dir || e.ino <= 5) {
+      const auto &data = s_Alloc->dir_data;
+      for (size_t off{0}; off < data.size(); off += p_BasicBlockSize) {
+        const size_t index{off / p_BasicBlockSize};
+        if (index >= s_Alloc->block_count) {
+          return false;
+        }
+        const uint64_t block{s_Alloc->explicit_data_blocks.empty() ? s_Alloc->first_block + index : s_Alloc->explicit_data_blocks[index]};
+        std::memmove(p_ImageData.data() + block * p_BasicBlockSize, data.data() + off, std::min<size_t>(p_BasicBlockSize, data.size() - off));
       }
-      const uint64_t block{s_Alloc->explicit_data_blocks.empty() ? s_Alloc->first_block + index : s_Alloc->explicit_data_blocks[index]};
-      if (block >= s_TotalBlocks) {
-        LOG(ERROR) << "Directory data for inode " << e.ino << " exceeds image size";
-        return false;
-      }
-      std::memmove(p_ImageData.data() + block * p_BasicBlockSize, s_DirData.data() + off, std::min<size_t>(p_BasicBlockSize, s_DirData.size() - off));
-    }
-  }
-
-  // --- Write file data into data blocks -------------------------------------
-  for (const pfs::PfsNewEntry &e : s_Entries) {
-    if (e.is_dir) {
-      continue;
-    }
-
-    std::vector<DataBlockAlloc>::iterator it{std::find_if(s_DataAllocs.begin(), s_DataAllocs.end(), [&e](const DataBlockAlloc &a) { return a.ino == e.ino; })};
-    const DataBlockAlloc *s_Alloc{(it != s_DataAllocs.end()) ? &*it : nullptr};
-    if (!s_Alloc) {
-      continue;
-    }
-
-    // Handle inline-generated data (system metadata entries such as
-    // blk_bitmap, ino_bitmap, block_addr_table).
-    if (!s_Alloc->dir_data.empty()) {
-      uint64_t s_DataOffset{s_Alloc->first_block * p_BasicBlockSize};
-      if (s_DataOffset + s_Alloc->dir_data.size() > s_ImageSize) {
-        LOG(ERROR) << "Inline data for inode " << e.ino << " exceeds image size";
-        return false;
-      }
-      std::memmove(p_ImageData.data() + s_DataOffset, s_Alloc->dir_data.data(), s_Alloc->dir_data.size());
       continue;
     }
 
@@ -3201,7 +2793,7 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
           return false;
         }
         if (!s_InFile.read(reinterpret_cast<char *>(p_ImageData.data() + s_BlkOff), // Flawfinder: ignore - bounds checked above
-                           static_cast<std::streamsize>(s_ChunkSize)).good() && !s_InFile.eof()) {
+                           static_cast<std::streamsize>(s_ChunkSize)).good()) {
           LOG(ERROR) << "Unable to read file data: " << e.full_path;
           s_InFile.close();
           return false;
@@ -3224,7 +2816,7 @@ static bool CreateImageFromEntries(std::vector<PfsNewEntry> &s_Entries, uint32_t
       return false;
     }
     if (!s_InFile.read(reinterpret_cast<char *>(p_ImageData.data() + s_DataOffset), // Flawfinder: ignore - destination buffer is sized to hold the full PFS image, offset + file_size is bounds-checked above
-                       static_cast<std::streamsize>(e.file_size)).good() && !s_InFile.eof()) {
+                       static_cast<std::streamsize>(e.file_size)).good()) {
       LOG(ERROR) << "Unable to read file data: " << e.full_path;
       s_InFile.close();
       return false;
@@ -3248,13 +2840,6 @@ bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pf
   if (p_InodeMap.empty() && p_DirChildOrder.empty() && p_BlockLayout == nullptr) {
     return PfsCreateImage(p_InputDir, p_BasicBlockSize, p_Format, p_IsEncrypted, p_IsSigned, p_SdKeyVer, p_CryptSeed, p_NumBlocks, p_ImageData);
   }
-
-  // This overload is identical to the base PfsCreateImage except that
-  // ScanDirectory receives the inode map and child-order maps for custom inode
-  // assignment and directory entry ordering. The implementation duplicates the
-  // base function body to avoid a large refactoring; a future cleanup should
-  // extract the shared core into a helper.
-  // TODO: Refactor to share implementation with base overload.
 
   if (!ValidateBasicBlockSize(p_BasicBlockSize)) {
     LOG(ERROR) << "Unsupported basic block size: " << Hex(p_BasicBlockSize);
@@ -3280,72 +2865,20 @@ bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pf
     return false;
   }
 
-  // Build entries with custom inode map.
-  std::vector<PfsNewEntry> s_Entries;
-  {
-    PfsNewEntry s_SuperRoot;
-    s_SuperRoot.name = "";
-    s_SuperRoot.is_dir = true;
-    s_SuperRoot.file_size = 0;
-    s_SuperRoot.ino = 0;
-    s_SuperRoot.parent_ino = 0;
-    s_SuperRoot.children.push_back(1);
-    s_Entries.push_back(std::move(s_SuperRoot));
-
-    PfsNewEntry s_UserRoot;
-    s_UserRoot.name = "uroot";
-    s_UserRoot.full_path = p_InputDir;
-    s_UserRoot.is_dir = true;
-    s_UserRoot.file_size = 0;
-    s_UserRoot.ino = 1;
-    s_UserRoot.parent_ino = 1;
-    s_Entries.push_back(std::move(s_UserRoot));
-  }
-  {
-    PfsNewEntry e;
-    e.name = "blk_bitmap";
-    e.is_dir = false;
-    e.file_size = 0;
-    e.ino = 2;
-    e.parent_ino = 0;
-    s_Entries[0].children.push_back(2);
-    s_Entries.push_back(std::move(e));
-
-    PfsNewEntry e2;
-    e2.name = "badblk_bitmap";
-    e2.is_dir = false;
-    e2.file_size = 0;
-    e2.ino = 3;
-    e2.parent_ino = 0;
-    s_Entries[0].children.push_back(3);
-    s_Entries.push_back(std::move(e2));
-
-    PfsNewEntry e3;
-    e3.name = "ino_bitmap";
-    e3.is_dir = false;
-    e3.file_size = 0;
-    e3.ino = 4;
-    e3.parent_ino = 0;
-    s_Entries[0].children.push_back(4);
-    s_Entries.push_back(std::move(e3));
-
-    PfsNewEntry e4;
-    e4.name = "block_addr_table";
-    e4.is_dir = false;
-    e4.file_size = 0;
-    e4.ino = 5;
-    e4.parent_ino = 0;
-    s_Entries[0].children.push_back(5);
-    s_Entries.push_back(std::move(e4));
-  }
-
+  auto s_Entries = SystemEntries(p_InputDir);
   uint32_t s_NextIno{6};
+  for (const auto &item : p_InodeMap) {
+    if (item.second == UINT32_MAX) {
+      return false;
+    }
+    s_NextIno = std::max(s_NextIno, item.second + 1);
+  }
   if (!ScanDirectory(p_InputDir, p_InputDir, 1, 1, s_NextIno, s_Entries, &p_InodeMap, &p_DirChildOrder)) {
     LOG(ERROR) << "Failed to scan input directory with custom inode map";
     return false;
   }
 
-  return CreateImageFromEntries(s_Entries, s_NextIno, p_InputDir, p_BasicBlockSize, s_DinodeStructSize, s_InodesPerBlock, p_Format, p_IsEncrypted, p_IsSigned, p_SdKeyVer, p_CryptSeed, p_NumBlocks, p_ImageData, p_BlockLayout);
+  return CreateImageFromEntries(s_Entries, s_NextIno, p_BasicBlockSize, s_DinodeStructSize, s_InodesPerBlock, p_Format, p_SdKeyVer, p_CryptSeed, p_NumBlocks, p_ImageData, p_BlockLayout);
 }
 
 } // namespace pfs

@@ -1,6 +1,3 @@
-// This is an open source non-commercial project. Dear PVS-Studio, please check it.
-// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
-
 /*
  * File: pfs_test.cc
  *
@@ -18,20 +15,28 @@
 // C
 
 // C++
-#include <algorithm>  // std::min
-#include <cstring>    // std::memcpy, std::memmove
-#include <filesystem> // std::filesystem::create_directories, std::filesystem::exists, std::filesystem::path, std::filesystem::remove_all, std::filesystem::temp_directory_path
-#include <fstream>    // std::ifstream, std::ofstream
-#include <vector>     // std::vector
+#include <algorithm>    // std::min
+#include <chrono>       // std::chrono::steady_clock::now
+#include <cstddef>      // size_t
+#include <cstdint>      // int64_t, uint32_t, UINT64_C, UINT64_MAX, uint64_t
+#include <cstring>      // std::memmove, std::memset
+#include <filesystem>   // std::filesystem::create_directories, std::filesystem::create_directory, std::filesystem::exists, std::filesystem::file_size, std::filesystem::path, std::filesystem::remove_all, std::filesystem::resize_file, std::filesystem::temp_directory_path
+#include <fstream>      // std::ifstream, std::ofstream
+#include <ios>          // std::ios::binary
+#include <iostream>     // std::cout
+#include <string>       // std::string, std::to_string
+#include <system_error> // std::error_code
+#include <utility>      // std::move
+#include <vector>       // std::vector
 
 // Other libraries
-#include <gtest/gtest.h> // testing macros
+#include <gtest/gtest.h> // ASSERT_EQ, ASSERT_NE, ASSERT_TRUE, EXPECT_EQ, EXPECT_FALSE, EXPECT_NE, EXPECT_TRUE, TEST
 
 // This Project's
 #include "mapped_buffer.h" // MappedBuffer
 
 // Banned
-// #include "../external/banned/banned.h"
+#include "../external/banned/banned.h"
 
 // ============================================================================
 // ilog2
@@ -72,6 +77,8 @@ TEST(Pfs, Ilog2) {
 static pfs::pfs_context makeCtx() {
   static MappedBuffer dummy(std::vector<unsigned char>(0x10000, 0));
   static pfs::pfs_header dummy_hdr{};
+  dummy_hdr = {};
+  dummy = MappedBuffer(std::vector<unsigned char>(0x10000, 0));
   // Provide zeros for most fields; we will override the few we care about
   pfs::pfs_context ctx{
       dummy,              // data reference
@@ -96,7 +103,7 @@ static pfs::pfs_context makeCtx() {
   ctx.dinode_scratch.resize(ctx.basic_block_size);
   ctx.indirect_scratch_0.resize(ctx.basic_block_size);
   ctx.indirect_scratch_1.resize(ctx.basic_block_size);
-  ctx.file_read_scratch.resize(ctx.basic_block_size * 2);
+  ctx.file_read_scratch.resize(ctx.basic_block_size);
 
   return ctx;
 }
@@ -133,7 +140,7 @@ TEST(Pfs, OffsetConversions) {
  */
 static void writeBlock(pfs::pfs_context &ctx, uint64_t blockNo, const std::vector<unsigned char> &buf) {
   size_t off{blockNo << ctx.basic_block_size_shift};
-  ::memmove(ctx.data.data() + off, buf.data(), std::min(buf.size(), ctx.basic_block_size));
+  std::memmove(ctx.data.data() + off, buf.data(), std::min(buf.size(), ctx.basic_block_size));
 }
 
 // @brief Write two blocks via @c PfsWriteBlocks, read them back with @c
@@ -215,12 +222,12 @@ TEST(Pfs, GetBlockListBasic) {
   EXPECT_EQ(list[2], 7u);
 
   // Simulate sentinel for contiguous
-  dinode.sdi64.direct_blocks[1].block_no = UINT64_C(0xFFFFFFFFFFFFFFFF);
-  dinode.sdi64.block_count = 5;
+  dinode.di64.direct_blocks[1].block_no = UINT64_C(0xFFFFFFFFFFFFFFFF);
+  dinode.di64.block_count = 5;
   list.clear();
   EXPECT_TRUE(pfs::PfsGetBlockList(ctx, &dinode, list));
   // Expect first block 5 then 5+1,5+2,... to satisfy size
-  EXPECT_GE(list.size(), 3u);
+  EXPECT_EQ(list, (std::vector<uint64_t>{5, 6, 7}));
 }
 
 // ============================================================================
@@ -276,13 +283,13 @@ TEST(Pfs, ParseDirEntriesCallbackStop) {
   e1->type = pfs::PFS_ENTRY_FILE;
   e1->name_size = 3;
   e1->entry_size = compute_entry_size(e1->name_size);
-  ::memcpy(e1->name, "foo", 3);
+  std::memmove(e1->name, "foo", 3);
   pfs::pfs_dir_entry *e2{reinterpret_cast<pfs::pfs_dir_entry *>(buf.data() + e1->entry_size)};
   e2->ino = 2;
   e2->type = pfs::PFS_ENTRY_FILE;
   e2->name_size = 3;
   e2->entry_size = compute_entry_size(e2->name_size);
-  ::memcpy(e2->name, "bar", 3);
+  std::memmove(e2->name, "bar", 3);
 
   int count{0};
   size_t got = pfs::PfsParseDirEntries(ctx, buf.data(), buf.size(), [&count](pfs::pfs_context & /*ctx*/, uint32_t /*ino*/, pfs::pfs_entry_type /*type*/, const std::string & /*name*/) {
@@ -326,8 +333,8 @@ TEST(Pfs, UnpackEntryPathTraversalBlocked) {
 TEST(Pfs, SuperRootDetect) {
   pfs::pfs_context ctx{makeCtx()};
   // Set super root dinode to some value and test is_superroot
-  pfs::pfs_dinode local;
-  ::memcpy(&local, ctx.header ? &ctx.header->super_root_dinode : nullptr, sizeof(local));
+  ASSERT_NE(ctx.header, nullptr);
+  pfs::pfs_dinode local{ctx.header->super_root_dinode};
   EXPECT_TRUE(pfs::PfsIsSuperRootDinode(ctx, &local));
   local.size = 123;
   EXPECT_FALSE(pfs::PfsIsSuperRootDinode(ctx, &local));
@@ -396,7 +403,7 @@ TEST(Pfs, CreateImageDoubleIndirect) {
   ctx.dinode_scratch.resize(ctx.basic_block_size);
   ctx.indirect_scratch_0.resize(ctx.basic_block_size);
   ctx.indirect_scratch_1.resize(ctx.basic_block_size);
-  ctx.file_read_scratch.resize(ctx.basic_block_size * 2);
+  ctx.file_read_scratch.resize(ctx.basic_block_size);
 
   // Locate the user root inode
   ASSERT_TRUE(pfs::PfsParseSuperRootDirectory(ctx));
@@ -495,4 +502,191 @@ TEST(Pfs, CreateImageTooBig) {
   EXPECT_FALSE(pfs::PfsCreateImage(tmp.string(), static_cast<uint32_t>(bbsize), pfs::PFS_FORMAT_32, false, false, 0, seed, 0, img));
 
   fs::remove_all(tmp);
+}
+
+TEST(Pfs, FragmentedReadAndBounds) {
+  auto ctx = makeCtx();
+  const auto n = ctx.basic_block_size;
+  std::memset(ctx.data.data() + 2 * n, 1, n);
+  std::memset(ctx.data.data() + 3 * n, 2, n);
+  std::memset(ctx.data.data() + 7 * n, 3, n);
+  std::vector<unsigned char> out(5);
+  ASSERT_TRUE(pfs::PfsFileReadRaw(ctx, {2, 7}, n + 3, n - 2, out.data(), 5));
+  EXPECT_EQ(out, (std::vector<unsigned char>{1, 1, 3, 3, 3}));
+  EXPECT_FALSE(pfs::PfsFileReadRaw(ctx, {2}, n + 3, n - 2, out.data(), 5));
+  EXPECT_FALSE(pfs::PfsFileReadRaw(ctx, {2}, n, UINT64_MAX, out.data(), 2));
+  EXPECT_TRUE(pfs::PfsFileReadRaw(ctx, {}, 0, 0, nullptr, 0));
+  EXPECT_FALSE(pfs::PfsReadBlocks(ctx, UINT64_MAX, out.data(), 1));
+  EXPECT_FALSE(pfs::PfsWriteBlocks(ctx, 0, out.data(), UINT64_MAX));
+}
+
+TEST(Pfs, DirectoryRecordBounds) {
+  auto ctx = makeCtx();
+  std::vector<unsigned char> bytes(24);
+  const uint32_t fields[]{0, 5, 2, 24};
+  std::memmove(bytes.data(), fields, 16);
+  bytes[16] = bytes[17] = '.';
+  EXPECT_EQ(pfs::PfsParseDirEntries(ctx, bytes.data(), bytes.size(), {}), 1u);
+  for (auto pos : {8, 12}) {
+    auto bad = bytes;
+    bad[pos] = 255;
+    EXPECT_EQ(pfs::PfsParseDirEntries(ctx, bad.data(), bad.size(), {}), 0u);
+  }
+  EXPECT_EQ(pfs::PfsParseDirEntries(ctx, bytes.data(), 20, {}), 0u);
+}
+
+TEST(Pfs, CompressedAndStoredBlocks) {
+  auto ctx = makeCtx();
+  // A zlib stream for 4096 'A' bytes followed by a stored block.
+  const unsigned char compressed[]{120, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 108, 239, 95, 202, 30, 14, 40, 0, 0, 0, 224, 221, 0, 255, 173, 16, 61};
+  auto *bytes = ctx.data.data() + 4096;
+  pfs::pfsc_header header{};
+  header.magic = PFSC_MAGIC;
+  header.block_size = 4096;
+  header.alignment = 4096;
+  header.block_table_offset = 64;
+  header.rounded_file_size = 8192;
+  header.block_data_offset = 128;
+  std::memmove(bytes, &header, sizeof(header));
+  uint64_t offsets[]{128, 128 + sizeof(compressed), 128 + sizeof(compressed) + 4096};
+  std::memmove(bytes + 64, offsets, sizeof(offsets));
+  std::memmove(bytes + 128, compressed, sizeof(compressed));
+  std::memset(bytes + offsets[1], 'B', 4096);
+  pfs::pfs_dinode inode{};
+  inode.flags = PFS_FILE_COMPRESSED;
+  inode.size = offsets[2];
+  std::vector<unsigned char> result(4);
+  ASSERT_TRUE(pfs::PfsFileRead(ctx, &inode, {1, 2}, 8192, 4094, result.data(), 4));
+  EXPECT_EQ(result, (std::vector<unsigned char>{'A', 'A', 'B', 'B'}));
+  bytes[64 + 8] = 0;
+  EXPECT_FALSE(pfs::PfsFileRead(ctx, &inode, {1, 2}, 8192, 4094, result.data(), 4));
+}
+
+namespace {
+struct PfsTestDirectory {
+  std::filesystem::path path;
+  ~PfsTestDirectory() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+} // namespace
+
+TEST(Pfs, SaveLayoutOnDisk) {
+  const auto dir = std::filesystem::temp_directory_path() / ("pfs-layout-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  const PfsTestDirectory cleanup{dir};
+  constexpr size_t n{32768};
+  {
+    std::ofstream file(dir / "payload", std::ios::binary);
+    for (int i = 0; i < 40; ++i)
+      file << std::string(n, static_cast<char>(i + 1));
+  }
+  std::vector<unsigned char> bytes;
+  pfs::PfsImageLayout layout;
+  ASSERT_TRUE(pfs::PfsCreateImage(dir.string(), n, pfs::PFS_FORMAT_32_SIGNED, true, true, 9, std::vector<unsigned char>(16), 96, bytes, &layout));
+  ASSERT_EQ(bytes.size(), 96 * n);
+  // Decode independently from the C++ structures used to emit the image.
+  auto le = [&](size_t pos, size_t width = 8) {
+    uint64_t value{0};
+    for(size_t i=0;i<width;++i) value |= uint64_t{bytes.at(pos+i)} << (8*i);
+    return value; };
+  EXPECT_EQ(le(0), 1u);
+  EXPECT_EQ(le(8), 20130315u);
+  EXPECT_EQ(le(0x1c, 2), 9u);
+  EXPECT_EQ(le(0x20, 4), n);
+  EXPECT_EQ(le(0x24, 4), 1u);
+  EXPECT_EQ(le(0x28), 1u);
+  EXPECT_EQ(le(0x30), 1024u);
+  EXPECT_EQ(le(0x38), 96u);
+  EXPECT_EQ(le(0x40), 23u);
+  EXPECT_EQ(le(0x50, 4), 65536u);
+  EXPECT_EQ(le(0x54, 4), 65566u);
+  EXPECT_EQ(le(0x58), 729088u);
+  EXPECT_EQ(le(0xb0), 23u);
+  EXPECT_EQ(le(0xd8), 2u);
+  EXPECT_EQ(le(0x2b8), 1u);
+  EXPECT_EQ(le(63 * n + 8), 20130315u);
+  EXPECT_EQ(le(28 * n + 63 * 4, 4), 0u);
+  EXPECT_EQ(le(28 * n + 64 * 4, 4), 0x80000048u);
+  EXPECT_EQ(le(72 * n + 20 * 36 + 32, 4), 64u);
+  EXPECT_EQ(bytes.at(25 * n + 9), 0x80u);
+  MappedBuffer image(std::move(bytes));
+  auto ctx = pfs::PfsMakeContext(image);
+  ASSERT_TRUE(pfs::PfsInitializeContext(ctx));
+  ASSERT_TRUE(pfs::PfsParseSuperRootDirectory(ctx));
+  ASSERT_TRUE(pfs::PfsUnpackAll(ctx, (dir / "out").string()));
+  std::ifstream input(dir / "out" / "payload", std::ios::binary);
+  std::string block(n, 0);
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_TRUE(input.read(block.data(), n));
+    ASSERT_EQ(block, std::string(n, static_cast<char>(i + 1)));
+  }
+}
+
+TEST(Pfs, CustomLayoutAndDirectoryFailures) {
+  const auto dir = std::filesystem::temp_directory_path() / ("pfs-custom-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  const PfsTestDirectory cleanup{dir};
+  constexpr size_t n{32768};
+  std::filesystem::create_directory(dir / "nested");
+  std::ofstream(dir / "nested" / "file", std::ios::binary).put('x');
+  std::vector<unsigned char> bytes;
+  for (auto format : {pfs::PFS_FORMAT_32, pfs::PFS_FORMAT_32_SIGNED, pfs::PFS_FORMAT_64, pfs::PFS_FORMAT_64_SIGNED}) {
+    ASSERT_TRUE(pfs::PfsCreateImage(dir.string(), n, format, false, (format & 1) != 0, 2, std::vector<unsigned char>(16), 96, bytes));
+    MappedBuffer image(std::move(bytes));
+    auto ctx = pfs::PfsMakeContext(image);
+    ASSERT_TRUE(pfs::PfsInitializeContext(ctx));
+    ASSERT_TRUE(pfs::PfsParseSuperRootDirectory(ctx));
+    EXPECT_TRUE(pfs::PfsPackAll(ctx, dir.string()));
+    ctx.header->magic = 0;
+    EXPECT_FALSE(pfs::PfsInitializeContext(ctx));
+  }
+  pfs::PfsBlockLayoutMap layout;
+  auto build = [&]() { return pfs::PfsCreateImage(dir.string(), n, pfs::PFS_FORMAT_32_SIGNED, false, true, 2, std::vector<unsigned char>(16), 96, bytes, {{"nested", 9}, {"nested/file", 12}}, {}, &layout); };
+  layout[12].data_blocks = {1};
+  EXPECT_FALSE(build());
+  layout[12].data_blocks = {40};
+  layout[9].data_blocks = {40};
+  EXPECT_FALSE(build());
+  layout.erase(9);
+  ASSERT_TRUE(build());
+  EXPECT_EQ(bytes.at(40 * n), 'x');
+  MappedBuffer image(std::move(bytes));
+  auto ctx = pfs::PfsMakeContext(image);
+  ASSERT_TRUE(pfs::PfsInitializeContext(ctx));
+  ASSERT_TRUE(pfs::PfsParseSuperRootDirectory(ctx));
+  pfs::pfs_dinode bitmap{};
+  ASSERT_TRUE(pfs::PfsGetDinode(ctx, 2, &bitmap));
+  auto bits = ctx.data.data() + bitmap.sdi32.direct_blocks[0].block_no * n;
+  EXPECT_EQ(bits[4], 0);
+  EXPECT_EQ(bits[5] & 0x80, 0x80);
+  std::filesystem::resize_file(dir / "nested" / "file", n + 1);
+  EXPECT_FALSE(pfs::PfsPackAll(ctx, dir.string()));
+  EXPECT_TRUE(ctx.directory_stack.empty());
+  pfs::pfs_dinode root{};
+  ASSERT_TRUE(pfs::PfsGetDinode(ctx, 1, &root));
+  auto *firstChild = ctx.data.data() + root.sdi32.direct_blocks[0].block_no * n + 48;
+  uint32_t self{1};
+  std::memmove(firstChild, &self, sizeof(self));
+  EXPECT_FALSE(pfs::PfsPackAll(ctx, dir.string()));
+  EXPECT_TRUE(ctx.directory_stack.empty());
+}
+
+TEST(Pfs, AddressTableCapacityBoundary) {
+  const auto dir = std::filesystem::temp_directory_path() / ("pfs-bat-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  const PfsTestDirectory cleanup{dir};
+  for (uint32_t total : {1024u, 1025u}) {
+    std::vector<unsigned char> bytes;
+    ASSERT_TRUE(pfs::PfsCreateImage(dir.string(), 4096, pfs::PFS_FORMAT_32, false, false, 0, std::vector<unsigned char>(16), total, bytes));
+    MappedBuffer image(std::move(bytes));
+    auto ctx = pfs::PfsMakeContext(image);
+    ASSERT_TRUE(pfs::PfsInitializeContext(ctx));
+    EXPECT_EQ(ctx.header->nbackup, 0u);
+    pfs::pfs_dinode bat{};
+    ASSERT_TRUE(pfs::PfsGetDinode(ctx, 5, &bat));
+    EXPECT_EQ(bat.size, total * 4u);
+    EXPECT_EQ(bat.di32.block_count, total == 1024 ? 1u : 2u);
+  }
 }

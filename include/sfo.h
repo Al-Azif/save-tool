@@ -27,6 +27,7 @@
 #ifndef SFO_H_
 #define SFO_H_
 
+#include <cstddef> // size_t
 #include <cstdint> // uint16_t, uint32_t
 #include <string>  // std::string
 #include <vector>  // std::vector

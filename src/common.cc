@@ -10,7 +10,7 @@
  *
  * Responsibilities:
  *     - Magic byte comparison (CheckMagic)
- *     - File reading and writing (WriteFile)
+ *     - File reading and writing (WriteFile, WritePreparedFile)
  *     - ZIP archive extraction and creation
  *     - Path safety validation (IsPathSafe)
  *     - Hex dump formatting (HexDump)
@@ -20,29 +20,44 @@
 #include "common.h"
 
 // C
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h> // CloseHandle, CreateFileA, CreateFileMappingA, FILE_ATTRIBUTE_NORMAL, FILE_MAP_READ, FILE_SHARE_READ, GENERIC_READ, GetFileSizeEx, HANDLE, INVALID_HANDLE_VALUE, LARGE_INTEGER, MapViewOfFile, OPEN_EXISTING, PAGE_READONLY, UnmapViewOfFile
+#undef ERROR // Windows.h defines ERROR=0; glog uses ERROR as a severity token
+#else
+#include <fcntl.h>    // O_RDONLY, open
+#include <sys/mman.h> // MAP_FAILED, MAP_PRIVATE, mmap, munmap, PROT_READ
+#include <sys/stat.h> // fstat, struct stat
+#include <unistd.h>   // close
+#endif
 
 // C++
-#include <algorithm>  // std::all_of, std::replace
-#include <cctype>     // std::isprint, std::isspace
-#include <cstddef>    // size_t
-#include <cstdint>    // int64_t, uint8_t, uint32_t, uint64_t, uintmax_t
-#include <cstring>    // std::memcmp
-#include <filesystem> // std::filesystem::create_directories, std::filesystem::directory_entry, std::filesystem::directory_iterator, std::filesystem::exists, std::filesystem::file_size, std::filesystem::is_directory, std::filesystem::is_regular_file, std::filesystem::path, std::filesystem::remove
-#include <fstream>    // std::ifstream, std::ofstream
-#include <iomanip>    // std::setfill, std::setw
-#include <ios>        // std::hex, std::ios::beg, std::ios::binary, std::ios::end, std::ios::in, std::ios::out, std::ios::trunc, std::streamsize, std::uppercase
-#include <sstream>    // std::stringstream
-#include <string>     // std::string
-#include <vector>     // std::vector
+#include <algorithm>    // std::all_of, std::replace, std::sort
+#include <cctype>       // std::isprint, std::isspace
+#include <cstddef>      // size_t
+#include <cstdint>      // int64_t, uint32_t, uint64_t, uintmax_t
+#include <cstdio>       // BUFSIZ
+#include <cstring>      // std::memcmp
+#include <filesystem>   // std::filesystem::create_directories, std::filesystem::directory_entry, std::filesystem::directory_iterator, std::filesystem::exists, std::filesystem::file_size, std::filesystem::is_directory, std::filesystem::is_regular_file, std::filesystem::path, std::filesystem::remove, std::filesystem::resize_file
+#include <fstream>      // std::ifstream, std::ofstream
+#include <functional>   // std::function
+#include <ios>          // std::ios::beg, std::ios::binary, std::ios::end, std::ios::in, std::ios::out, std::ios::trunc, std::streamoff, std::streamsize
+#include <string>       // std::string, std::string::npos
+#include <string_view>  // std::string_view
+#include <system_error> // std::error_code
+#include <vector>       // std::vector
 
 // Other libraries
 #include <glog/logging.h> // LOG
-#include <zip.h>          // zip_close, zip_dir_add, zip_discard, zip_error_fini, zip_error_init_with_code, zip_error_strerror, zip_error_t, zip_fclose, zip_file, zip_file_add, zip_fopen_index, zip_fread, zip_get_num_entries, zip_int64_t, zip_open, zip_open_from_source, zip_set_file_compression, zip_source_buffer_create, zip_source_file, zip_source_free, zip_source_t, zip_stat, zip_stat_index, zip_strerror, zip_t, zip_uint64_t, ZIP_CM_STORE, ZIP_CREATE, ZIP_FL_ENC_UTF_8, ZIP_FL_OVERWRITE, ZIP_RDONLY, ZIP_TRUNCATE
+#include <zip.h>          // zip_close, ZIP_CM_STORE, ZIP_CREATE, zip_dir_add, zip_discard, zip_error_fini, zip_error_init_with_code, zip_error_strerror, zip_error_t, zip_fclose, zip_file, zip_file_add, ZIP_FL_ENC_UTF_8, ZIP_FL_OVERWRITE, zip_fopen_index, zip_fread, zip_get_num_entries, zip_int64_t, zip_open, zip_open_from_source, ZIP_RDONLY, zip_set_file_compression, zip_source_buffer_create, zip_source_file, zip_source_free, zip_source_t, zip_stat, zip_stat_index, zip_strerror, zip_t, ZIP_TRUNCATE, zip_uint64_t
 
 // This Project's
 
 // Banned
-#include "../external/banned/banned.h"
+#include "banned.h"
 
 // ============================================================================
 // Magic validation
@@ -52,7 +67,7 @@
  * @brief Compares the first @p p_MagicLen bytes of @p p_Input against @p
           p_Magic.
  *
- * All three pointer / size preconditions are checked defensively before the
+ * All three pointer/size preconditions are checked defensively before the
  * comparison. When the comparison fails and @p p_Silent is false, a LOG(ERROR)
  * is emitted; the silent path is used by callers that probe multiple possible
  * magical constants (e.g. the three ZIP variants).
@@ -65,15 +80,21 @@
  */
 bool CheckMagic(const unsigned char *p_Input, const char *p_Magic, size_t p_MagicLen, bool p_Silent) {
   if (p_Input == nullptr) {
-    LOG(ERROR) << "Input data is NULL";
+    if (!p_Silent) {
+      LOG(ERROR) << "Input data is NULL";
+    }
     return false;
   }
   if (p_Magic == nullptr) {
-    LOG(ERROR) << "Input magic is NULL";
+    if (!p_Silent) {
+      LOG(ERROR) << "Input magic is NULL";
+    }
     return false;
   }
   if (p_MagicLen == 0) {
-    LOG(ERROR) << "Magic length is zero";
+    if (!p_Silent) {
+      LOG(ERROR) << "Magic length is zero";
+    }
     return false;
   }
 
@@ -128,15 +149,39 @@ bool CheckMagicFile(const std::filesystem::path &p_FilePath, const char *p_Magic
     return false;
   }
 
-  std::vector<unsigned char> s_InputData(p_MagicLen);
-  if (!s_InputFile.read(reinterpret_cast<char *>(s_InputData.data()), p_MagicLen).good()) { // Flawfinder: ignore - Buffer sized to p_MagicLen, checked above
+  // Small magics (all real uses are 4 bytes) read into a stack buffer; only
+  // oversized probes allocate
+  unsigned char s_MagicStack[16]{0}; // Flawfinder: ignore - Fixed-size stack buffer, read length is clamped to sizeof(s_MagicStack) by s_UseStackBuffer
+  const bool s_UseStackBuffer{p_MagicLen <= sizeof(s_MagicStack)};
+  std::vector<unsigned char> s_InputData(s_UseStackBuffer ? 0 : p_MagicLen, '\0');
+  unsigned char *s_ReadBuffer{s_UseStackBuffer ? s_MagicStack : s_InputData.data()};
+  if (!s_InputFile.read(reinterpret_cast<char *>(s_ReadBuffer), p_MagicLen).good()) { // Flawfinder: ignore - Buffer sized to p_MagicLen, checked above
     s_InputFile.close();
     LOG(ERROR) << "Unable to read input file " << p_FilePath;
     return false;
   }
   s_InputFile.close();
 
-  return CheckMagic(s_InputData.data(), p_Magic, p_MagicLen, p_Silent);
+  return CheckMagic(s_ReadBuffer, p_Magic, p_MagicLen, p_Silent);
+}
+
+// ============================================================================
+// Buffer utilities
+// ============================================================================
+
+/*
+ * @brief Returns true if a read-only input buffer overlaps a vector's storage.
+ *
+ * Overlap detection is done with a simple range check:
+ *   [in, in + inLen) ∩ [out.data(), out.data() + out.size()) ≠ ∅
+ *
+ * Called both *before* the vector is modified (catching the case where the
+ * caller passed a pointer into the vector's existing storage) and *after*
+ * resizing (catching the rare case where the allocator hands back a block that
+ * overlaps the input).
+ */
+bool BuffersOverlap(const unsigned char *p_In, size_t p_InLen, const std::vector<unsigned char> &p_Out) {
+  return p_In != nullptr && !p_Out.empty() && p_In < p_Out.data() + p_Out.size() && p_In + p_InLen > p_Out.data();
 }
 
 // ============================================================================
@@ -151,41 +196,18 @@ bool CheckMagicFile(const std::filesystem::path &p_FilePath, const char *p_Magic
  * behaviour on negative char values (common on platforms where `char` is
  * signed).
  */
-bool IsEmptyString(const std::string &p_InputString) {
-  if (p_InputString.empty() || std::all_of(p_InputString.begin(), p_InputString.end(), [](char c) { return std::isspace(static_cast<unsigned char>(c)); })) {
-    return true;
-  }
-
-  return false;
+bool IsEmptyString(std::string_view p_InputString) noexcept {
+  return p_InputString.empty() || std::all_of(p_InputString.begin(), p_InputString.end(), [](unsigned char c) { return std::isspace(c); });
 }
 
 /*
  * @brief Returns true if @p p_Input ends with the substring @p p_Match.
  *
  * Edge cases:
- *   - Empty @p p_Match -> trivially true (every string ends with "").
- *   - Empty @p p_Input with non-empty @p p_Match -> false.
  *   - @p p_Input shorter than @p p_Match -> false (cannot contain it).
  */
-bool EndsWith(const std::string &p_Input, const std::string &p_Match) {
-  if (IsEmptyString(p_Match)) {
-    return true;
-  }
-
-  // p_Input is empty but p_Match is not - already handled by the check above.
-  if (IsEmptyString(p_Input)) {
-    return false;
-  }
-
-  if (p_Input.size() < p_Match.size()) {
-    return false;
-  }
-
-  if (p_Input.compare(p_Input.size() - p_Match.size(), p_Match.size(), p_Match) == 0) {
-    return true;
-  }
-
-  return false;
+bool EndsWith(std::string_view p_Input, std::string_view p_Match) noexcept {
+  return p_Input.size() >= p_Match.size() && p_Input.compare(p_Input.size() - p_Match.size(), p_Match.size(), p_Match) == 0;
 }
 
 // ============================================================================
@@ -208,13 +230,135 @@ bool EndsWith(const std::string &p_Input, const std::string &p_Match) {
  * legitimate, but they are uncommon enough that a log entry helps during
  * debugging.
  */
-bool WriteFile(const unsigned char *p_Input, size_t p_InputLen, const std::string &p_OutputPath, int64_t p_Offset) {
+#if defined(_WIN32)
+bool MappedFile::Open(const std::string &p_Path) {
+  this->Close();
+
+  HANDLE s_FileHandle{CreateFileA(p_Path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+  if (s_FileHandle == INVALID_HANDLE_VALUE) {
+    LOG(ERROR) << "Unable to open " << p_Path;
+    return false;
+  }
+
+  LARGE_INTEGER s_FileSize{};
+  if (!GetFileSizeEx(s_FileHandle, &s_FileSize)) {
+    LOG(ERROR) << "Unable to stat " << p_Path;
+    CloseHandle(s_FileHandle);
+    return false;
+  }
+
+  if (s_FileSize.QuadPart <= 0) {
+    LOG(ERROR) << "File is empty: " << p_Path;
+    CloseHandle(s_FileHandle);
+    return false;
+  }
+
+  HANDLE s_MapHandle{CreateFileMappingA(s_FileHandle, nullptr, PAGE_READONLY, 0, 0, nullptr)};
+  if (s_MapHandle == nullptr) {
+    LOG(ERROR) << "Unable to map " << p_Path;
+    CloseHandle(s_FileHandle);
+    return false;
+  }
+
+  void *s_View{MapViewOfFile(s_MapHandle, FILE_MAP_READ, 0, 0, 0)};
+  if (s_View == nullptr) {
+    LOG(ERROR) << "Unable to map " << p_Path;
+    CloseHandle(s_MapHandle);
+    CloseHandle(s_FileHandle);
+    return false;
+  }
+
+  this->m_Data = static_cast<const unsigned char *>(s_View);
+  this->m_Size = static_cast<size_t>(s_FileSize.QuadPart);
+  this->m_FileHandle = s_FileHandle;
+  this->m_MapHandle = s_MapHandle;
+
+  return true;
+}
+
+void MappedFile::Close() {
+  if (this->m_Data != nullptr) {
+    UnmapViewOfFile(this->m_Data);
+    this->m_Data = nullptr;
+    this->m_Size = 0;
+  }
+  if (this->m_MapHandle != nullptr) {
+    CloseHandle(static_cast<HANDLE>(this->m_MapHandle));
+    this->m_MapHandle = nullptr;
+  }
+  if (this->m_FileHandle != nullptr) {
+    CloseHandle(static_cast<HANDLE>(this->m_FileHandle));
+    this->m_FileHandle = nullptr;
+  }
+}
+#else
+bool MappedFile::Open(const std::string &p_Path) {
+  this->Close();
+
+  int s_Fd{open(p_Path.c_str(), O_RDONLY)}; // Flawfinder: ignore - readonly mmap only, no file creation or shell/exec semantics; caller validates extracted paths and this is not used to write or alter filesystem state
+  if (s_Fd < 0) {
+    LOG(ERROR) << "Unable to open " << p_Path;
+    return false;
+  }
+
+  struct stat s_Stat {};
+  if (fstat(s_Fd, &s_Stat) != 0) {
+    LOG(ERROR) << "Unable to stat " << p_Path;
+    close(s_Fd);
+    return false;
+  }
+
+  if (s_Stat.st_size <= 0) {
+    LOG(ERROR) << "File is empty: " << p_Path;
+    close(s_Fd);
+    return false;
+  }
+
+  void *s_Mapped{mmap(nullptr, s_Stat.st_size, PROT_READ, MAP_PRIVATE, s_Fd, 0)};
+  close(s_Fd);
+  if (s_Mapped == MAP_FAILED) {
+    LOG(ERROR) << "Unable to map " << p_Path;
+    return false;
+  }
+
+  this->m_Data = static_cast<const unsigned char *>(s_Mapped);
+  this->m_Size = static_cast<size_t>(s_Stat.st_size);
+
+  // Files are walked sequentially; let the kernel drop pages aggressively
+  // after they are read instead of holding the whole file resident.
+  madvise(s_Mapped, s_Stat.st_size, MADV_SEQUENTIAL);
+
+  return true;
+}
+
+void MappedFile::Close() {
+  if (this->m_Data != nullptr) {
+    munmap(const_cast<unsigned char *>(this->m_Data), this->m_Size); // Flawfinder: ignore - const_cast is required by the munmap signature; the pages are not modified
+    this->m_Data = nullptr;
+    this->m_Size = 0;
+  }
+}
+#endif
+
+const unsigned char *MappedFile::Data() const {
+  return this->m_Data;
+}
+
+size_t MappedFile::Size() const {
+  return this->m_Size;
+}
+
+MappedFile::~MappedFile() {
+  this->Close();
+}
+
+bool WriteFile(const unsigned char *p_Input, size_t p_InputLen, const std::filesystem::path &p_OutputPath, int64_t p_Offset) {
   if (p_Input == nullptr && p_InputLen != 0) {
     LOG(ERROR) << "Input data is NULL";
     return false;
   }
 
-  if (IsEmptyString(p_OutputPath)) {
+  if (p_OutputPath.empty()) {
     LOG(ERROR) << "Empty path argument";
     return false;
   }
@@ -224,10 +368,11 @@ bool WriteFile(const unsigned char *p_Input, size_t p_InputLen, const std::strin
     LOG(WARNING) << "Input length is zero";
   }
 
-  // Create parent directories (equivalent to `mkdir -p`).
-  std::filesystem::path s_RootDirectory(p_OutputPath);
-  s_RootDirectory.remove_filename();
-  if (!IsEmptyString(s_RootDirectory.string())) {
+  // Create parent directories (equivalent to `mkdir -p`). Use parent_path()
+  // rather than remove_filename(): the latter leaves a trailing slash, which
+  // libc++'s create_directories rejects (macOS) while libstdc++ accepts it.
+  const std::filesystem::path s_RootDirectory{p_OutputPath.parent_path()};
+  if (!s_RootDirectory.empty()) {
     if (!std::filesystem::exists(s_RootDirectory)) {
       if (!std::filesystem::create_directories(s_RootDirectory)) {
         LOG(ERROR) << "Failed to create directory: " << s_RootDirectory;
@@ -282,6 +427,77 @@ bool WriteFile(const unsigned char *p_Input, size_t p_InputLen, const std::strin
   return true;
 }
 
+bool WritePreparedFile(const std::filesystem::path &p_Path, const std::function<bool(const std::function<bool(size_t p_OutputSize)> &p_Prepare, const std::function<bool(uint64_t p_Offset, const unsigned char *p_Data, size_t p_Len)> &p_WriteAt)> &p_Export) {
+  if (!p_Export) {
+    LOG(ERROR) << "Chunk writer is empty";
+    return false;
+  }
+
+  if (p_Path.empty()) {
+    LOG(ERROR) << "Empty path argument";
+    return false;
+  }
+
+  const std::filesystem::path s_RootDirectory{p_Path.parent_path()};
+  if (!s_RootDirectory.empty() && !std::filesystem::exists(s_RootDirectory) && !std::filesystem::create_directories(s_RootDirectory)) {
+    LOG(ERROR) << "Failed to create directory: " << s_RootDirectory;
+    return false;
+  }
+
+  if (std::filesystem::exists(p_Path) && !std::filesystem::is_regular_file(p_Path)) {
+    LOG(ERROR) << "Output path exists, but is not a file: " << p_Path;
+    return false;
+  }
+
+  const auto s_Prepare{[&p_Path](size_t p_OutputSize) {
+    std::ofstream s_OutputFile(p_Path, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!s_OutputFile || !s_OutputFile.good()) {
+      LOG(ERROR) << "Cannot open output file: " << p_Path;
+      s_OutputFile.close();
+      return false;
+    }
+    s_OutputFile.close();
+    // Size the file up-front; the gap bytes between the written regions read
+    // back as zeros, matching the zero-filled vector export
+    std::error_code s_ErrorCode{};
+    std::filesystem::resize_file(p_Path, p_OutputSize, s_ErrorCode);
+    if (s_ErrorCode) {
+      LOG(ERROR) << "Failed to resize output file: " << p_Path;
+      return false;
+    }
+    return true; }};
+  const auto s_WriteAt{[&p_Path](uint64_t p_Offset, const unsigned char *p_Data, size_t p_Len) {
+    // Zero-length writes are no-ops. Offset 0 uses in|out rather than
+    // WriteFile's truncate-on-offset-0 branch so the pre-sized zeros survive.
+    if (p_Len == 0) {
+      return true;
+    }
+    std::ofstream s_OutputFile(p_Path, std::ios::out | std::ios::in | std::ios::binary);
+    if (!s_OutputFile || !s_OutputFile.good()) {
+      LOG(ERROR) << "Cannot open output file: " << p_Path;
+      s_OutputFile.close();
+      return false;
+    }
+    s_OutputFile.seekp(static_cast<std::streamoff>(p_Offset), std::ios::beg);
+    s_OutputFile.write(reinterpret_cast<const char *>(p_Data), static_cast<std::streamsize>(p_Len));
+    if (!s_OutputFile) {
+      LOG(ERROR) << "Failed to write to file: " << p_Path;
+      s_OutputFile.close();
+      return false;
+    }
+    s_OutputFile.close();
+    return true; }};
+
+  if (!p_Export(s_Prepare, s_WriteAt)) {
+    if (std::filesystem::exists(p_Path) && !std::filesystem::remove(p_Path)) {
+      LOG(ERROR) << "Failed to remove partial output file: " << p_Path;
+    }
+    return false;
+  }
+
+  return true;
+}
+
 // ============================================================================
 // Path-safety helpers
 // ============================================================================
@@ -292,44 +508,42 @@ bool WriteFile(const unsigned char *p_Input, size_t p_InputLen, const std::strin
  *
  * Rejects empty strings, absolute paths (leading '/'), embedded NULL bytes,
  * backslashes, and any path component that is exactly "..". The ".." check
- * uses a slash-sandwich: the string is enclosed in '/' and searched for
- * "/../", which catches bare "..", "../prefix", "suffix/..", and interior
- * "/../" without false-positives on names like "safe..name" (which becomes
- * "/safe..name/" - no match).
+ * matches the four shapes a "/"-sandwiched search for "/../" would catch:
+ * bare "..", "../prefix", "suffix/..", and interior "/../" — without
+ * false-positives on names like "safe..name".
  *
  * Callers that compose this path with an output directory should still
  * canonicalise and verify containment as an additional safety net, but this
  * function itself is now a meaningful first traversal barrier.
  */
-bool IsPathSafe(const std::string &filename) {
-  if (filename.empty()) {
+bool IsPathSafe(const std::string &p_Filename) {
+  if (p_Filename.empty()) {
     return false;
   }
 
-  // Absolute paths are never acceptable as relative ZIP / download targets.
-  if (filename[0] == '/') {
+  // Absolute paths are never acceptable as relative ZIP/download targets.
+  if (p_Filename[0] == '/') {
     return false;
   }
 
   // Embedded NULL bytes can be used to truncate paths on some filesystems.
-  if (filename.find('\0') != std::string::npos) {
+  if (p_Filename.find('\0') != std::string::npos) {
     return false;
   }
 
   // Backslashes are not a valid path separator on the target platform and can
   // be used to smuggle Windows-style traversal sequences. Normalisation of
   // backslashes is the job of SanitizeZipEntryName(), not this validator.
-  if (filename.find('\\') != std::string::npos) {
+  if (p_Filename.find('\\') != std::string::npos) {
     return false;
   }
 
   // Reject ".." as a path component without rejecting filenames that merely
-  // contain two adjacent dots (e.g. "safe..name"). Surrounding the string with
-  // '/' turns a bare ".." into "/../" and an interior "a/.." into "/a/../",
-  // both of which contain the substring "/../". A filename like "safe..name"
-  // becomes "/safe..name/", which does not match.
-  const std::string s_Sandwiched{'/' + filename + '/'};
-  if (s_Sandwiched.find("/../") != std::string::npos) {
+  // contain two adjacent dots (e.g. "safe..name"). A ".." component is a bare
+  // "..", a leading "../", a trailing "/..", or an interior "/../"; checking
+  // those four shapes directly is the same predicate a "/"-sandwiched substring
+  // search implements, without building a copy of the string.
+  if (p_Filename == ".." || p_Filename.compare(0, 3, "../") == 0 || (p_Filename.size() >= 3 && p_Filename.compare(p_Filename.size() - 3, 3, "/..") == 0) || p_Filename.find("/../") != std::string::npos) {
     return false;
   }
 
@@ -346,9 +560,9 @@ bool IsPathSafe(const std::string &filename) {
  * This is a defense-in-depth complement to IsPathSafe() and the canonical
  * containment check in ExtractZipMemoryToDir().
  */
-std::string SanitizeZipEntryName(const std::string &name) {
+std::string SanitizeZipEntryName(const std::string &p_Name) {
   // Normalise Windows-style backslash separators first.
-  std::string s_Normalized{name};
+  std::string s_Normalized{p_Name};
   std::replace(s_Normalized.begin(), s_Normalized.end(), '\\', '/');
 
   // Walk every path component and retain only ordinary names.
@@ -369,17 +583,48 @@ std::string SanitizeZipEntryName(const std::string &name) {
 // ============================================================================
 
 /*
+ * @brief Opens @p p_Path as a fresh binary output stream for a ZIP entry.
+ *
+ * Mirrors WriteFile()'s truncate-path guards (empty path, not-a-regular-file
+ * rejection, open failure) so the per-entry stream used by the ZIP extractors
+ * fails with the same log lines WriteFile() would have produced; the parent
+ * directories have already been created by the caller.
+ *
+ * @return true when @p p_Output is open and ready for writes.
+ */
+static bool OpenZipEntryStream(const std::filesystem::path &p_Path, std::ofstream &p_Output) {
+  if (p_Path.empty()) {
+    LOG(ERROR) << "Empty path argument";
+    return false;
+  }
+
+  if (std::filesystem::exists(p_Path) && !std::filesystem::is_regular_file(p_Path)) {
+    LOG(ERROR) << "Output path exists, but is not a file: " << p_Path;
+    return false;
+  }
+
+  p_Output.open(p_Path, std::ios::out | std::ios::trunc | std::ios::binary); // Flawfinder: ignore - Caller supplies the extraction destination and it is validated as a regular file before opening
+  if (!p_Output || !p_Output.good()) {
+    LOG(ERROR) << "Cannot open output file: " << p_Path;
+    return false;
+  }
+
+  return true;
+}
+
+/*
  * @brief Extracts a ZIP archive held in memory into a directory on disk.
  *
  * Uses libzip's source-from-buffer API to avoid writing the archive to a
- * temporary file first. Each entry is read in BUFSIZ-sized chunks and written
- * to the corresponding output path via WriteFile().
+ * temporary file first. Each entry is read in BUFSIZ-sized chunks and streamed
+ * to the corresponding output path through a single std::ofstream per entry
+ * (opened lazily, so zero-byte entries produce no file).
  *
  * The function probes three ZIP magic signatures because a valid archive can
  * start with any of them depending on how it was created:
  *   - PK\x03\x04 - normal local file header.
  *   - PK\x05\x06 - empty archive (end-of-central-directory only).
- *   - PK\x07\x08 - spanned / split archive.
+ *   - PK\x07\x08 - spanned/split archive.
  *
  * **Path-traversal protection** is applied in three layers for every entry:
  *   1. IsPathSafe()           - rejects absolute paths, NULL bytes,
@@ -400,7 +645,7 @@ std::string SanitizeZipEntryName(const std::string &name) {
  * their parent directories have been created, since the directory creation is
  * handled inline for every entry.
  */
-bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, const std::string &p_OutputPath) {
+bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, const std::filesystem::path &p_OutputPath) {
   if (p_Input == nullptr) {
     LOG(ERROR) << "Input data is NULL";
     return false;
@@ -415,15 +660,15 @@ bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, cons
     return false;
   }
 
-  if (IsEmptyString(p_OutputPath)) {
+  if (p_OutputPath.empty()) {
     LOG(ERROR) << "Empty path argument";
     return false;
   }
 
   // Probe all three valid ZIP magic signatures.
-  if (!CheckMagic(p_Input, c_ZipMagic_, sizeof(c_ZipMagic_)) &&           //
-      !CheckMagic(p_Input, c_ZipEmptyMagic_, sizeof(c_ZipEmptyMagic_)) && //
-      !CheckMagic(p_Input, c_ZipSpannedMagic_, sizeof(c_ZipSpannedMagic_))) {
+  if (!CheckMagic(p_Input, c_ZipMagic_, sizeof(c_ZipMagic_), true) &&           //
+      !CheckMagic(p_Input, c_ZipEmptyMagic_, sizeof(c_ZipEmptyMagic_), true) && //
+      !CheckMagic(p_Input, c_ZipSpannedMagic_, sizeof(c_ZipSpannedMagic_), true)) {
     LOG(ERROR) << "Invalid ZIP magic";
     return false;
   }
@@ -471,7 +716,7 @@ bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, cons
 
       // --- Layer 1: path-safety check ---------------------------------------
       // Rejects absolute paths, embedded NULL bytes, backslashes, and any ".."
-      // component (via the slash-sandwich trick in IsPathSafe()).
+      // component (see IsPathSafe()).
       if (!IsPathSafe(s_RawName)) {
         LOG(ERROR) << "ZIP entry has unsafe name, aborting extraction: " << s_RawName;
         zip_discard(s_Zip);
@@ -509,9 +754,10 @@ bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, cons
 
       LOG(INFO) << "Extracting " << s_SafeName << " to " << s_ExtractedFilePath << "...";
 
-      // Ensure parent directories exist.
-      std::filesystem::path s_RootDirectory{s_ExtractedFilePath};
-      s_RootDirectory.remove_filename();
+      // Ensure parent directories exist. Use parent_path() rather than
+      // remove_filename(): the latter leaves a trailing slash, which libc++'s
+      // create_directories rejects (macOS) while libstdc++ accepts it.
+      const std::filesystem::path s_RootDirectory{s_ExtractedFilePath.parent_path()};
       if (!std::filesystem::exists(s_RootDirectory)) {
         if (!std::filesystem::create_directories(s_RootDirectory)) {
           LOG(ERROR) << "Failed to create directory: " << s_RootDirectory;
@@ -522,7 +768,7 @@ bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, cons
 
       // Skip pure directory entries - detected by the trailing '/' in the RAW
       // entry name and a zero payload size (the directory itself has already
-      // been created above via remove_filename / create_directories).
+      // been created above via parent_path/create_directories).
       if (s_ZipStat.size == 0 && !s_RawName.empty() && s_RawName.back() == '/') {
         continue;
       }
@@ -534,12 +780,15 @@ bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, cons
         return false;
       }
 
-      // Read in BUFSIZ chunks and write incrementally using the offset
-      // parameter of WriteFile. This avoids allocating the full file in memory
-      // and mirrors a streaming extraction pattern.
+      // Read in BUFSIZ chunks and stream them through a single output stream
+      // per entry, instead of re-running WriteFile (and its path guards, open,
+      // seek, and close) for every chunk. The stream opens lazily so a
+      // zero-byte entry still produces no file, exactly as the WriteFile loop
+      // did.
       std::vector<unsigned char> s_Buffer(BUFSIZ, '\0');
-      uint64_t l_Sum{0};
-      while (l_Sum != s_ZipStat.size) {
+      uint64_t s_Sum{0};
+      std::ofstream s_OutputFile;
+      while (s_Sum != s_ZipStat.size) {
         int64_t s_ReadLen{zip_fread(s_ZippedFile, s_Buffer.data(), s_Buffer.size())};
         if (s_ReadLen < 0) {
           LOG(ERROR) << "zip_fread";
@@ -547,14 +796,23 @@ bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, cons
           zip_discard(s_Zip);
           return false;
         }
-        if (!WriteFile(s_Buffer.data(), s_ReadLen, s_ExtractedFilePath, l_Sum)) {
+        if (!s_OutputFile.is_open() && !OpenZipEntryStream(s_ExtractedFilePath, s_OutputFile)) {
           LOG(ERROR) << "Failed to extract " << s_SafeName << " to " << s_ExtractedFilePath;
           zip_fclose(s_ZippedFile);
           zip_discard(s_Zip);
           return false;
         }
-        l_Sum += s_ReadLen;
+        s_OutputFile.write(reinterpret_cast<const char *>(s_Buffer.data()), s_ReadLen);
+        if (!s_OutputFile) {
+          LOG(ERROR) << "Failed to write to file: " << s_ExtractedFilePath;
+          LOG(ERROR) << "Failed to extract " << s_SafeName << " to " << s_ExtractedFilePath;
+          zip_fclose(s_ZippedFile);
+          zip_discard(s_Zip);
+          return false;
+        }
+        s_Sum += s_ReadLen;
       }
+      s_OutputFile.close();
       zip_fclose(s_ZippedFile);
 
       LOG(INFO) << "Extracted " << s_SafeName;
@@ -654,9 +912,9 @@ bool ExtractZipFileToDir(const std::string &p_InputPath, const std::string &p_Ou
 
       LOG(INFO) << "Extracting " << s_SafeName << " to " << s_ExtractedFilePath << "...";
 
-      // Ensure parent directories exist.
-      std::filesystem::path s_RootDirectory{s_ExtractedFilePath};
-      s_RootDirectory.remove_filename();
+      // Ensure parent directories exist (parent_path, not remove_filename —
+      // see ExtractZipMemoryToDir for the libc++ trailing-slash issue).
+      const std::filesystem::path s_RootDirectory{s_ExtractedFilePath.parent_path()};
       if (!std::filesystem::exists(s_RootDirectory)) {
         if (!std::filesystem::create_directories(s_RootDirectory)) {
           LOG(ERROR) << "Failed to create directory: " << s_RootDirectory;
@@ -677,10 +935,12 @@ bool ExtractZipFileToDir(const std::string &p_InputPath, const std::string &p_Ou
         return false;
       }
 
-      // Stream extraction in BUFSIZ chunks.
+      // Stream extraction in BUFSIZ chunks through a single output stream per
+      // entry (see ExtractZipMemoryToDir for why the stream opens lazily).
       std::vector<unsigned char> s_Buffer(BUFSIZ, '\0');
-      uint64_t l_Sum{0};
-      while (l_Sum != s_ZipStat.size) {
+      uint64_t s_Sum{0};
+      std::ofstream s_OutputFile;
+      while (s_Sum != s_ZipStat.size) {
         int64_t s_ReadLen{zip_fread(s_ZippedFile, s_Buffer.data(), s_Buffer.size())};
         if (s_ReadLen < 0) {
           LOG(ERROR) << "zip_fread";
@@ -688,14 +948,23 @@ bool ExtractZipFileToDir(const std::string &p_InputPath, const std::string &p_Ou
           zip_discard(s_Zip);
           return false;
         }
-        if (!WriteFile(s_Buffer.data(), s_ReadLen, s_ExtractedFilePath, l_Sum)) {
+        if (!s_OutputFile.is_open() && !OpenZipEntryStream(s_ExtractedFilePath, s_OutputFile)) {
           LOG(ERROR) << "Failed to extract " << s_SafeName << " to " << s_ExtractedFilePath;
           zip_fclose(s_ZippedFile);
           zip_discard(s_Zip);
           return false;
         }
-        l_Sum += s_ReadLen;
+        s_OutputFile.write(reinterpret_cast<const char *>(s_Buffer.data()), s_ReadLen);
+        if (!s_OutputFile) {
+          LOG(ERROR) << "Failed to write to file: " << s_ExtractedFilePath;
+          LOG(ERROR) << "Failed to extract " << s_SafeName << " to " << s_ExtractedFilePath;
+          zip_fclose(s_ZippedFile);
+          zip_discard(s_Zip);
+          return false;
+        }
+        s_Sum += s_ReadLen;
       }
+      s_OutputFile.close();
       zip_fclose(s_ZippedFile);
 
       LOG(INFO) << "Extracted " << s_SafeName;
@@ -736,10 +1005,19 @@ bool ExtractZipFileToDir(const std::string &p_InputPath, const std::string &p_Ou
  * @return true on success.
  */
 static bool AddDirectoryToZip(zip_t *p_Zip, const std::filesystem::path &p_BasePath, const std::filesystem::path &p_CurrentPath, const std::string &p_Prefix) {
+  // Host filesystems enumerate directory entries in arbitrary order (ext4 hash
+  // order vs APFS), so sort the paths for a reproducible archive layout.
+  std::vector<std::filesystem::path> s_Paths;
   for (const std::filesystem::directory_entry &l_Entry : std::filesystem::directory_iterator(p_CurrentPath)) {
-    std::string s_RelName{p_Prefix.empty() ? l_Entry.path().filename().string() : p_Prefix + "/" + l_Entry.path().filename().string()};
+    // cppcheck-suppress useStlAlgorithm - Project convention uses raw loops, std::transform rewrite is forbidden
+    s_Paths.push_back(l_Entry.path());
+  }
+  std::sort(s_Paths.begin(), s_Paths.end());
 
-    if (l_Entry.is_directory()) {
+  for (const std::filesystem::path &l_Path : s_Paths) {
+    std::string s_RelName{p_Prefix.empty() ? l_Path.filename().string() : p_Prefix + "/" + l_Path.filename().string()};
+
+    if (std::filesystem::is_directory(l_Path)) {
       // Add an explicit directory entry to the archive so that empty
       // directories are preserved.
       if (zip_dir_add(p_Zip, (s_RelName + "/").c_str(), ZIP_FL_ENC_UTF_8) < 0) {
@@ -747,13 +1025,18 @@ static bool AddDirectoryToZip(zip_t *p_Zip, const std::filesystem::path &p_BaseP
         return false;
       }
       // Recurse into the sub-directory.
-      if (!AddDirectoryToZip(p_Zip, p_BasePath, l_Entry.path(), s_RelName)) {
+      if (!AddDirectoryToZip(p_Zip, p_BasePath, l_Path, s_RelName)) {
         return false;
       }
-    } else if (l_Entry.is_regular_file()) {
+    } else if (std::filesystem::is_regular_file(l_Path)) {
       // Create a zip source directly from the file on disk. libzip will read
       // the file lazily when zip_close() is called.
-      zip_source_t *s_Src{zip_source_file(p_Zip, l_Entry.path().c_str(), 0, -1)};
+#if defined(_WIN32)
+      // On Windows path::c_str() returns const wchar_t*; narrow it first.
+      zip_source_t *s_Src{zip_source_file(p_Zip, l_Path.string().c_str(), 0, -1)};
+#else
+      zip_source_t *s_Src{zip_source_file(p_Zip, l_Path.c_str(), 0, -1)};
+#endif
       if (s_Src == nullptr) {
         LOG(ERROR) << "zip_source_file failed for: " << s_RelName << " - " << zip_strerror(p_Zip);
         return false;
@@ -890,7 +1173,7 @@ uint32_t RoundUp(uint32_t p_NumToRound, uint32_t p_Multiple) {
 // ============================================================================
 
 /*
- * @brief Produces a human-readable hex dump formatted like`xxd` /
+ * @brief Produces a human-readable hex dump formatted like `xxd` /
           `hexdump -C`.
  *
  * Each row contains:
@@ -899,52 +1182,62 @@ uint32_t RoundUp(uint32_t p_NumToRound, uint32_t p_Multiple) {
  *   - 16 hex bytes separated by spaces (with an extra gap after byte 7).
  *   - An ASCII representation (non-printable bytes shown as '.').
  *
- * Based on the public-domain hex-dump snippet from
- * https://stackoverflow.com/a/29865.
+ * Fully optimized: single allocation, no stringstream, no locale/formatting overhead.
  */
-std::string HexDump(const void *p_Pointer, size_t p_Len, const std::string &p_Prefix) {
+std::string HexDump(const void *p_Pointer, size_t p_Len, std::string_view p_Prefix) {
   if (p_Pointer == nullptr || p_Len == 0) {
-    return std::string();
+    return {};
   }
 
-  const unsigned char *s_Buffer{static_cast<const unsigned char *>(p_Pointer)};
+  const unsigned char *s_Buf{static_cast<const unsigned char *>(p_Pointer)};
 
-  std::stringstream s_OutputString;
+  // Rough upper bound: prefix + "XXXXXXXX: " + 16 * 3 + gap + 16 ASCII + '\n'
+  // 8 + 2 + 49 + 1 + 16 + 1 = ~77 chars per line + prefix
+  const size_t s_Lines{(p_Len + 15) / 16};
+  std::string s_Output;
+  s_Output.reserve(s_Lines * (p_Prefix.size() + 77));
+
+  static constexpr char s_Hex[] = "0123456789ABCDEF";
 
   for (size_t i{0}; i < p_Len; i += 16) {
-    // Offset column.
-    s_OutputString << p_Prefix << std::uppercase << std::setfill('0') << std::setw(8) << std::hex << i << ": ";
+    // Prefix
+    s_Output.append(p_Prefix);
 
-    // Hex column (16 bytes per row, space-separated, extra gap at byte 7).
-    for (uint8_t j{0}; j < 16; j++) {
+    // 8-digit offset
+    for (int j{28}; j >= 0; j -= 4) {
+      s_Output.push_back(s_Hex[(i >> j) & 0xF]);
+    }
+    s_Output.append(": ");
+
+    // Hex bytes (with extra space after byte 7)
+    for (size_t j{0}; j < 16; ++j) {
       if (i + j < p_Len) {
-        s_OutputString << std::uppercase << std::setfill('0') << std::setw(2) << std::hex << static_cast<uint32_t>(s_Buffer[i + j]) << " ";
+        const unsigned char s_Char{s_Buf[i + j]};
+        s_Output.push_back(s_Hex[s_Char >> 4]);
+        s_Output.push_back(s_Hex[s_Char & 0xF]);
+        s_Output.push_back(' ');
       } else {
-        s_OutputString << "   ";
+        s_Output.append("   ");
       }
       if (j == 7) {
-        s_OutputString << " ";
+        s_Output.push_back(' ');
       }
     }
 
-    s_OutputString << " ";
+    s_Output.push_back(' ');
 
-    // ASCII column (printable characters, or '.' for non-printable).
-    for (uint8_t j{0}; j < 16; j++) {
+    // ASCII column
+    for (size_t j{0}; j < 16; ++j) {
       if (i + j < p_Len) {
-        if (std::isprint(static_cast<unsigned char>(s_Buffer[i + j]))) {
-          s_OutputString << s_Buffer[i + j];
-        } else {
-          s_OutputString << ".";
-        }
+        const unsigned char s_Char{s_Buf[i + j]};
+        s_Output.push_back(std::isprint(s_Char) ? static_cast<char>(s_Char) : '.');
       }
     }
 
-    // Newline between rows, but not after the last row.
     if (i + 16 < p_Len) {
-      s_OutputString << "\n";
+      s_Output.push_back('\n');
     }
   }
 
-  return s_OutputString.str();
+  return s_Output;
 }

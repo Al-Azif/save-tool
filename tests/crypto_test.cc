@@ -15,28 +15,29 @@
 // C
 
 // C++
+#include <cstddef>  // size_t
+#include <cstdint>  // int32_t
 #include <cstring>  // std::memcmp
 #include <iomanip>  // std::setfill, std::setw
-#include <iostream> // std::cerr, std::cout
+#include <ios>      // std::hex
+#include <iostream> // std::cout
 #include <limits>   // std::numeric_limits
 #include <sstream>  // std::ostringstream
 #include <string>   // std::string
 #include <vector>   // std::vector
 
 // Other libraries
-#include <glog/logging.h>  // LOG
-#include <gmock/gmock.h>   // Google Mock
-#include <gtest/gtest.h>   // testing macros
+#include <gmock/gmock.h>   // EXPECT_CALL, MOCK_METHOD, ON_CALL, testing::_, testing::Invoke, testing::NiceMock, testing::Return
+#include <gtest/gtest.h>   // ASSERT_EQ, ASSERT_GT, ASSERT_NE, ASSERT_TRUE, EXPECT_EQ, EXPECT_FALSE, EXPECT_TRUE, TEST
 #include <openssl/bn.h>    // BN_bn2bin, BN_free, BN_num_bytes
-#include <openssl/evp.h>   // EVP_PKEY, EVP_PKEY_CTX, EVP_MD_CTX, EVP_CIPHER_CTX
-#include <openssl/rand.h>  // RAND_bytes
-#include <openssl/rsa.h>   // RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING
-#include <openssl/types.h> // BIGNUM typedef
+#include <openssl/evp.h>   // EVP_DigestSignFinal, EVP_DigestSignInit, EVP_DigestSignUpdate, EVP_MD_CTX_free, EVP_MD_CTX_new, EVP_PKEY_CTX_free, EVP_PKEY_CTX_new_id, EVP_PKEY_free, EVP_PKEY_get_bn_param, EVP_PKEY_keygen, EVP_PKEY_keygen_init, EVP_PKEY_RSA, EVP_sha256
+#include <openssl/rsa.h>   // EVP_PKEY_CTX_set_rsa_keygen_bits, RSA_NO_PADDING, RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING
+#include <openssl/types.h> // BIGNUM, ENGINE, EVP_CIPHER, EVP_CIPHER_CTX, EVP_MAC, EVP_MAC_CTX, EVP_MD, EVP_MD_CTX, EVP_PKEY, EVP_PKEY_CTX, OSSL_LIB_CTX, OSSL_PARAM, OSSL_PARAM_BLD
 
 // This Project's
 
 // Banned
-#include "../external/banned/banned.h"
+#include "banned.h"
 
 // ============================================================================
 // Google Mock for OpenSSL API (tests use NiceMock wrappers)
@@ -369,7 +370,7 @@ TEST(Crypto, RsaPrivateDecrypt_Smoke) {
   bool s_Ok{RsaPrivateDecrypt(s_Mod.data(), s_Mod.size(), s_Exp.data(), s_Exp.size(), s_Priv.data(), s_Priv.size(), s_Ct.data(), s_Ct.size(), s_Pt, s_Mod.size(), RSA_PKCS1_PADDING)};
   EXPECT_TRUE(s_Ok);
   ASSERT_EQ(s_Pt.size(), sizeof(s_Msg) - 1);
-  EXPECT_EQ(0, memcmp(s_Pt.data(), s_Msg, s_Pt.size()));
+  EXPECT_EQ(0, std::memcmp(s_Pt.data(), s_Msg, s_Pt.size()));
 
   EVP_PKEY_free(s_Pkey);
 }
@@ -454,7 +455,7 @@ TEST(Crypto, AesDecryptEcb) {
   ASSERT_GT(s_Clen, size_t{0});
   size_t s_Plen{AesDecryptEcb(s_Key, 0x10, s_Ct.data(), s_Clen, s_Pt, 1)};
   ASSERT_EQ(s_Plen, sizeof(s_Plaintext) - 1);
-  ASSERT_EQ(0, memcmp(s_Pt.data(), s_Plaintext, s_Plen));
+  ASSERT_EQ(0, std::memcmp(s_Pt.data(), s_Plaintext, s_Plen));
 }
 
 // ============================================================================
@@ -481,7 +482,7 @@ TEST(Crypto, AesDecryptCbc) {
   ASSERT_GT(s_Clen, size_t{0});
   size_t s_Plen{AesDecryptCbc(s_Key, 0x10, s_Iv, s_Ct.data(), s_Clen, s_Pt, 1)};
   ASSERT_EQ(s_Plen, sizeof(s_Plaintext) - 1);
-  ASSERT_EQ(0, memcmp(s_Pt.data(), s_Plaintext, s_Plen));
+  ASSERT_EQ(0, std::memcmp(s_Pt.data(), s_Plaintext, s_Plen));
 }
 
 // ============================================================================
@@ -510,7 +511,7 @@ TEST(Crypto, AesDecryptXts) {
   ASSERT_GT(s_Clen, size_t{0});
   size_t s_Plen{AesDecryptXts(s_Key, 0x20, s_Iv, s_Ct.data(), s_Clen, s_Pt, 1)};
   ASSERT_EQ(s_Plen, sizeof(s_Plaintext) - 1);
-  ASSERT_EQ(0, memcmp(s_Pt.data(), s_Plaintext, s_Plen));
+  ASSERT_EQ(0, std::memcmp(s_Pt.data(), s_Plaintext, s_Plen));
 }
 
 // ============================================================================
@@ -537,7 +538,7 @@ TEST(Crypto, AesDecryptCbcCts) {
   ASSERT_GT(s_Clen, size_t{0});
   size_t s_Plen{AesDecryptCbcCts(s_Key, 0x10, s_Iv, s_Ct.data(), s_Clen, s_Pt)};
   ASSERT_EQ(s_Plen, sizeof(s_Plaintext));
-  ASSERT_EQ(0, memcmp(s_Pt.data(), s_Plaintext, s_Plen));
+  ASSERT_EQ(0, std::memcmp(s_Pt.data(), s_Plaintext, s_Plen));
 }
 
 // @brief AES-CBC-CTS round-trip for every valid key size (128, 192, 256).
@@ -552,7 +553,7 @@ TEST(Crypto, AesCbcCts_ValidKeySizes) {
     ASSERT_GT(s_Clen, size_t{0});
     size_t s_Plen{AesDecryptCbcCts(s_Key, l_KeyLen, s_Iv, s_Ct.data(), s_Clen, s_Pt)};
     ASSERT_EQ(s_Plen, sizeof(s_Plaintext));
-    ASSERT_EQ(0, memcmp(s_Pt.data(), s_Plaintext, s_Plen));
+    ASSERT_EQ(0, std::memcmp(s_Pt.data(), s_Plaintext, s_Plen));
   }
 }
 
@@ -623,7 +624,7 @@ TEST(Crypto, Cmac_Aes256) {
 // RSA - additional invalid-argument coverage
 // ============================================================================
 
-// @brief Test every individual null-pointer / zero-length argument for @c
+// @brief Test every individual null-pointer/zero-length argument for @c
 //        RsaPkcs1V15Verify.
 TEST(Crypto, RsaPkcs1V15Verify_InvalidInputs) {
   unsigned char s_Dummy[1]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
@@ -638,7 +639,7 @@ TEST(Crypto, RsaPkcs1V15Verify_InvalidInputs) {
   EXPECT_FALSE(RsaPkcs1V15Verify(s_Dummy, 1, s_Dummy, 1, s_Dummy, 1, s_Dummy, 0));
 }
 
-// @brief Test every individual null-pointer / zero-length argument for @c
+// @brief Test every individual null-pointer/zero-length argument for @c
 //        RsaPkcs1V15Sign.
 TEST(Crypto, RsaPkcs1V15Sign_InvalidInputs) {
   unsigned char s_Dummy[1]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
@@ -835,7 +836,7 @@ TEST(Crypto, BnBin2bnFailure) {
   SetOpenSsl(nullptr);
 }
 
-// @brief Systematically inject @c nullptr into every allocator / operation
+// @brief Systematically inject @c nullptr into every allocator/operation
 //        function pointer and verify that the affected crypto function returns
 //        failure. Each pointer is saved, replaced, tested, then immediately
 //        restored so that later tests are not affected.
@@ -844,12 +845,12 @@ TEST(Crypto, BnBin2bnFailure) {
 // - EVP_PKEY_new, EVP_MD_CTX_new, BN_new, OSSL_PARAM_BLD_new
 // - EVP_PKEY_CTX_new_from_name, EVP_PKEY_CTX_new
 // - EVP_CIPHER_CTX_new (AES path)
-// - EVP_MAC_fetch (HMAC / CMAC path)
-// - EncryptInit / EncryptUpdate / EncryptFinal
-// - DecryptInit / DecryptUpdate / DecryptFinal
-// - DigestVerifyInit / DigestVerifyUpdate / DigestVerifyFinal
+// - EVP_MAC_fetch (HMAC/CMAC path)
+// - EncryptInit/EncryptUpdate/EncryptFinal
+// - DecryptInit/DecryptUpdate/DecryptFinal
+// - DigestVerifyInit/DigestVerifyUpdate/DigestVerifyFinal
 // - OSSL_PARAM_BLD_push_BN, OSSL_PARAM_BLD_to_param
-// - DigestInit / DigestUpdate / DigestFinal (SHA-256 path)
+// - DigestInit/DigestUpdate/DigestFinal (SHA-256 path)
 // - EVP_CIPHER_CTX_set_padding
 // - EVP_MAC_CTX_new, EVP_MAC_init, EVP_MAC_update, EVP_MAC_final
 TEST(Crypto, OtherAllocFailures) {
@@ -1134,7 +1135,7 @@ TEST(Crypto, AesEncryptCbcCts_ExactBlock) {
   ASSERT_EQ(s_Clen, sizeof(s_Plaintext));
   size_t s_Plen{AesDecryptCbcCts(s_Key, c_Aes128KeySizeBytes_, s_Iv, s_Ct.data(), s_Clen, s_Pt)};
   EXPECT_EQ(s_Plen, sizeof(s_Plaintext));
-  EXPECT_EQ(0, memcmp(s_Pt.data(), s_Plaintext, s_Plen));
+  EXPECT_EQ(0, std::memcmp(s_Pt.data(), s_Plaintext, s_Plen));
 }
 
 // @brief Known-answer test for the "one full block + 4-byte tail" edge case.
@@ -1161,7 +1162,7 @@ TEST(Crypto, AesCbcCts_OneBlockPlusTail) {
   std::vector<unsigned char> s_Pt;
   size_t s_Plen{AesDecryptCbcCts(s_Key, sizeof(s_Key), s_Iv, s_Ct.data(), s_Clen, s_Pt)};
   ASSERT_EQ(s_Plen, sizeof(s_Plaintext));
-  EXPECT_EQ(0, memcmp(s_Pt.data(), s_Plaintext, s_Plen));
+  EXPECT_EQ(0, std::memcmp(s_Pt.data(), s_Plaintext, s_Plen));
 }
 
 // @brief Comprehensive invalid-argument coverage for both encrypt and decrypt
@@ -1194,7 +1195,7 @@ TEST(Crypto, AesCbcCts_InvalidArgs) {
 }
 
 // ============================================================================
-// Invalid-argument tests for hash / MAC functions
+// Invalid-argument tests for hash/MAC functions
 // ============================================================================
 
 // @brief @c Sha256 null data, zero length, and overlapping buffers.
@@ -1383,7 +1384,7 @@ TEST(Crypto, AesXtsStream_RoundTrip) {
 
 // @brief @c AesCbcCtsStream: streamed encryption/decryption in arbitrary chunk
 //        splits must produce byte-identical results to the one-shot @c
-//        AesEncryptCbcCts / @c AesDecryptCbcCts for both directions. Sizes
+//        AesEncryptCbcCts/@c AesDecryptCbcCts for both directions. Sizes
 //        17-31 pin the "exactly one full block" quirk (tail keystream derived
 //        from the original IV), and the split {whole} covers a single Update.
 TEST(Crypto, AesCbcCtsStream_MatchesOneShot) {
@@ -1542,7 +1543,7 @@ TEST(Crypto, Stream_InvalidArgs) {
   const unsigned char s_Data[0x20]{0}; // Flawfinder: ignore - Fixed-size test/crypto buffer, length is a compile-time constant
   std::vector<unsigned char> s_Out;
 
-  // NULL key / zero key length for the MAC streams
+  // NULL key/zero key length for the MAC streams
   HmacSha1Stream s_Hmac1Null(nullptr, 4);
   EXPECT_FALSE(s_Hmac1Null.IsValid());
   EXPECT_FALSE(s_Hmac1Null.Update(s_Data, 1));

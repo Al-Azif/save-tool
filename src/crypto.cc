@@ -35,21 +35,26 @@
 #include <algorithm> // std::copy, std::max
 #include <atomic>    // std::atomic, std::memory_order_acquire, std::memory_order_relaxed, std::memory_order_release
 #include <cstddef>   // size_t
-#include <cstdint>   // int32_t, INT32_MAX, uint32_t, uint64_t
+#include <cstdint>   // INT32_MAX, int32_t
 #include <limits>    // std::numeric_limits
 #include <vector>    // std::vector
 
 // Other libraries
 #include <glog/logging.h>        // LOG
 #include <openssl/aes.h>         // AES_BLOCK_SIZE
-#include <openssl/bn.h>          // BN_bin2bn, BN_free, BN_new
-#include <openssl/evp.h>         // EVP_CIPHER_CTX_free, EVP_CIPHER_CTX_new, EVP_DecryptFinal_ex, EVP_DecryptInit_ex, EVP_DecryptUpdate, EVP_DigestFinal_ex, EVP_DigestInit_ex, EVP_DigestSignFinal, EVP_DigestSignInit, EVP_DigestSignUpdate, EVP_DigestUpdate, EVP_DigestVerifyFinal, EVP_DigestVerifyInit, EVP_DigestVerifyUpdate, EVP_EncryptFinal_ex, EVP_EncryptInit_ex, EVP_EncryptUpdate, EVP_MAC_CTX_free, EVP_MAC_CTX_new, EVP_MAC_fetch, EVP_MAC_final, EVP_MAC_free, EVP_MAC_init, EVP_MAC_update, EVP_MD_CTX_free, EVP_MD_CTX_new, EVP_PKEY_CTX_free, EVP_PKEY_CTX_new, EVP_PKEY_CTX_new_from_name, EVP_PKEY_CTX_set_rsa_padding, EVP_PKEY_KEYPAIR, EVP_PKEY_decrypt, EVP_PKEY_decrypt_init, EVP_PKEY_encrypt, EVP_PKEY_encrypt_init, EVP_PKEY_free, EVP_PKEY_fromdata, EVP_PKEY_fromdata_init, EVP_PKEY_get_bits, EVP_PKEY_new, EVP_aes_128_cbc, EVP_aes_128_ecb, EVP_aes_128_xts, EVP_aes_192_cbc, EVP_aes_192_ecb, EVP_aes_256_cbc, EVP_aes_256_ecb, EVP_aes_256_xts, EVP_sha256, OSSL_PARAM_construct_end, OSSL_PARAM_construct_utf8_string
-#include <openssl/param_build.h> // OSSL_PARAM_BLD_free, OSSL_PARAM_BLD_new, OSSL_PARAM_BLD_push_BN, OSSL_PARAM_BLD_to_param, OSSL_PARAM_free
+#include <openssl/bn.h>          // BN_free
+#include <openssl/evp.h>         // EVP_aes_128_cbc, EVP_aes_128_ecb, EVP_aes_128_xts, EVP_aes_192_cbc, EVP_aes_192_ecb, EVP_aes_256_cbc, EVP_aes_256_ecb, EVP_aes_256_xts, EVP_CIPHER_CTX_free, EVP_MAC_CTX_free, EVP_MAC_free, EVP_MD_CTX_free, EVP_PKEY_CTX_free, EVP_PKEY_free, EVP_PKEY_KEYPAIR, EVP_sha256
+#include <openssl/param_build.h> // OSSL_PARAM_BLD_free
+#include <openssl/params.h>      // OSSL_PARAM_construct_end, OSSL_PARAM_construct_utf8_string, OSSL_PARAM_free
 #include <openssl/rsa.h>         // RSA_NO_PADDING, RSA_PKCS1_OAEP_PADDING, RSA_PKCS1_PADDING
-#include <openssl/sha.h>         // SHA_DIGEST_LENGTH, SHA256_DIGEST_LENGTH
+#include <openssl/sha.h>         // SHA256_DIGEST_LENGTH, SHA_DIGEST_LENGTH
+#include <openssl/types.h>       // BIGNUM, EVP_CIPHER, EVP_CIPHER_CTX, EVP_MAC, EVP_MAC_CTX, EVP_MD_CTX, EVP_PKEY, EVP_PKEY_CTX, OSSL_PARAM, OSSL_PARAM_BLD
+
+// This Project's
+#include "common.h" // BuffersOverlap
 
 // Banned
-#include "../external/banned/banned.h"
+#include "banned.h"
 
 // ============================================================================
 // OpenSSL API implementation and global accessor
@@ -81,10 +86,6 @@ void SetOpenSsl(OpenSslApi *p_Api) {
 // ============================================================================
 // Internal helpers
 // ============================================================================
-
-static bool BuffersOverlap(const unsigned char *p_In, size_t p_InLen, const std::vector<unsigned char> &p_Out) {
-  return p_In != nullptr && !p_Out.empty() && p_In < p_Out.data() + p_Out.size() && p_In + p_InLen > p_Out.data();
-}
 
 /*
  * @brief Rounds @p p_X up to the nearest multiple of @p p_Align.
@@ -2501,7 +2502,7 @@ fail:
 /*
  * @brief Computes a CMAC (Cipher-based MAC) over the input data.
  *
- * CMAC is defined in NIST SP 800-38B / RFC 4493 and produces a fixed 16-byte
+ * CMAC is defined in NIST SP 800-38B/RFC 4493 and produces a fixed 16-byte
  * (0x10) tag regardless of key size. The underlying block cipher is selected
  * automatically based on the key length:
  *   - 16 bytes -> AES-128-CBC

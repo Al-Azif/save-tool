@@ -16,19 +16,22 @@
 
 // C++
 #include <algorithm>    // std::min
-#include <filesystem>   // std::filesystem::create_directories, std::filesystem::create_directory, std::filesystem::exists, std::filesystem::file_size, std::filesystem::path, std::filesystem::remove_all, std::filesystem::temp_directory_path
-#include <fstream>      // std::ofstream, std::ifstream
-#include <string>       // std::string
+#include <cstdint>      // uint32_t, uint64_t
+#include <cstring>      // std::memcmp
+#include <filesystem>   // std::filesystem::create_directories, std::filesystem::create_directory, std::filesystem::exists, std::filesystem::path, std::filesystem::remove_all, std::filesystem::temp_directory_path
+#include <fstream>      // std::ifstream, std::ofstream
+#include <ios>          // std::ios::binary
+#include <string>       // std::string, std::string::npos
 #include <system_error> // std::error_code
 #include <vector>       // std::vector
 
 // Other libraries
-#include <gtest/gtest.h> // testing::Test, EXPECT_*
+#include <gtest/gtest.h> // EXPECT_EQ, EXPECT_FALSE, EXPECT_NE, EXPECT_TRUE, TEST
 
 // This Project's
 
 // Banned
-#include "../external/banned/banned.h"
+#include "banned.h"
 
 // ============================================================================
 // Test helpers
@@ -41,23 +44,23 @@
  * each test starts with a clean slate. Exceptions during cleanup are silently
  * swallowed - the helper must never cause a test to abort.
  *
- * @param[in] name Leaf name appended to the system temp directory.
+ * @param[in] p_Name Leaf name appended to the system temp directory.
  * @return The full path to the (now non-existent) temporary location.
  */
-static std::filesystem::path makeTempPath(const std::string &name) {
-  std::filesystem::path p{std::filesystem::temp_directory_path() / name};
+static std::filesystem::path MakeTempPath(const std::string &p_Name) {
+  std::filesystem::path s_Path{std::filesystem::temp_directory_path() / p_Name};
   // Attempt to remove anything at this path; if it's a non-empty directory use
   // remove_all and ignore errors so the caller starts with a clean slate.
   try {
-    if (std::filesystem::exists(p)) {
-      std::error_code ec;
-      std::filesystem::remove_all(p, ec);
-      (void)ec;
+    if (std::filesystem::exists(s_Path)) {
+      std::error_code s_ErrorCode;
+      std::filesystem::remove_all(s_Path, s_ErrorCode);
+      (void)s_ErrorCode;
     }
   } catch (...) {
     // Ignore - helper should never throw
   }
-  return p;
+  return s_Path;
 }
 
 // ============================================================================
@@ -72,16 +75,18 @@ TEST(Common, IsEmptyString) {
   EXPECT_FALSE(IsEmptyString("foo"));
 }
 
-// @brief Verify @c EndsWith for matching, non-matching, empty, and whitespace-
-//        only edge cases.
+// @brief Verify @c EndsWith for matching, non-matching, empty, and whitespace
+//        edge cases.
 TEST(Common, EndsWith) {
   EXPECT_TRUE(EndsWith("foobar", "bar"));
   EXPECT_FALSE(EndsWith("foobar", "baz"));
 
-  // Empty/whitespace patterns are considered matches of any string
   EXPECT_TRUE(EndsWith("", ""));      // Both empty -> true
   EXPECT_TRUE(EndsWith("foo", ""));   // Non-empty input with empty match
-  EXPECT_TRUE(EndsWith("   ", "  ")); // Whitespace-only treated as empty
+  EXPECT_FALSE(EndsWith("foo", " "));
+  EXPECT_TRUE(EndsWith("foo ", " "));
+  EXPECT_TRUE(EndsWith("   ", "  "));
+  EXPECT_FALSE(EndsWith(" ", "  "));
 
   EXPECT_FALSE(EndsWith("", "nonempty")); // Empty input cannot end with non-empty
 }
@@ -93,24 +98,24 @@ TEST(Common, EndsWith) {
 // @brief Verify in-memory magic checks with valid, invalid, null-pointer, and
 //        zero-length inputs.
 TEST(Common, CheckMagic) {
-  const unsigned char data[] = "MAGIC";
-  EXPECT_TRUE(CheckMagic(data, "MAGIC", 5, true));
-  EXPECT_FALSE(CheckMagic(data, "NOMAG", 5, true));
+  const unsigned char s_Data[] = "MAGIC";
+  EXPECT_TRUE(CheckMagic(s_Data, "MAGIC", 5, true));
+  EXPECT_FALSE(CheckMagic(s_Data, "NOMAG", 5, true));
   EXPECT_FALSE(CheckMagic(nullptr, "M", 1));
-  EXPECT_FALSE(CheckMagic(data, nullptr, 1));
-  EXPECT_FALSE(CheckMagic(data, "M", 0));
+  EXPECT_FALSE(CheckMagic(s_Data, nullptr, 1));
+  EXPECT_FALSE(CheckMagic(s_Data, "M", 0));
 }
 
 // @brief Verify file-based magic checks by writing a known header to disk and
 //        comparing against both a matching and a non-matching magic.
 TEST(Common, CheckMagicFile) {
-  std::filesystem::path path{makeTempPath("common_magic_test.bin")};
-  std::ofstream ofs(path, std::ios::binary);
-  ofs.write("MAGIC", 5);
-  ofs.close();
+  std::filesystem::path s_Path{MakeTempPath("common_magic_test.bin")};
+  std::ofstream s_Ofs(s_Path, std::ios::binary);
+  s_Ofs.write("MAGIC", 5);
+  s_Ofs.close();
 
-  EXPECT_TRUE(CheckMagicFile(path.string(), "MAGIC", 5, true));
-  EXPECT_FALSE(CheckMagicFile(path.string(), "WRONG", 5, true));
+  EXPECT_TRUE(CheckMagicFile(s_Path.string(), "MAGIC", 5, true));
+  EXPECT_FALSE(CheckMagicFile(s_Path.string(), "WRONG", 5, true));
   EXPECT_FALSE(CheckMagicFile("", "M", 1, true));
 }
 
@@ -121,19 +126,19 @@ TEST(Common, CheckMagicFile) {
 // @brief Round-trip test: write a small buffer, read it back, then write at an
 //        offset and confirm only the targeted byte changed.
 TEST(Common, WriteFileAndRoundtrip) {
-  std::filesystem::path path{makeTempPath("common_write_test.bin")};
-  unsigned char sample[] = {0x01, 0x02, 0x03};
-  EXPECT_TRUE(WriteFile(sample, sizeof(sample), path.string()));
-  std::ifstream ifs(path, std::ios::binary);
-  std::vector<unsigned char> buf(sizeof(sample));
-  ifs.read(reinterpret_cast<char *>(buf.data()), buf.size());
-  EXPECT_EQ(memcmp(buf.data(), sample, buf.size()), 0);
+  std::filesystem::path s_Path{MakeTempPath("common_write_test.bin")};
+  unsigned char s_Sample[]{0x01, 0x02, 0x03};
+  EXPECT_TRUE(WriteFile(s_Sample, sizeof(s_Sample), s_Path.string()));
+  std::ifstream s_Ifs(s_Path, std::ios::binary);
+  std::vector<unsigned char> s_Buf(sizeof(s_Sample));
+  s_Ifs.read(reinterpret_cast<char *>(s_Buf.data()), s_Buf.size()); // Flawfinder: ignore - Read length equals the output vector size, cannot overflow
+  EXPECT_EQ(std::memcmp(s_Buf.data(), s_Sample, s_Buf.size()), 0);
   // Offset write
-  unsigned char more[] = {0xFF};
-  EXPECT_TRUE(WriteFile(more, sizeof(more), path.string(), 1));
-  ifs.seekg(0);
-  ifs.read(reinterpret_cast<char *>(buf.data()), buf.size());
-  EXPECT_EQ(buf[1], 0xFF);
+  unsigned char s_More[]{0xFF};
+  EXPECT_TRUE(WriteFile(s_More, sizeof(s_More), s_Path.string(), 1));
+  s_Ifs.seekg(0);
+  s_Ifs.read(reinterpret_cast<char *>(s_Buf.data()), s_Buf.size()); // Flawfinder: ignore - Read length equals the output vector size, cannot overflow
+  EXPECT_EQ(s_Buf[1], 0xFF);
 }
 
 // ============================================================================
@@ -146,20 +151,20 @@ TEST(Common, RoundUpAndHexDump) {
   EXPECT_EQ(RoundUp(5, 4), 8u);
   EXPECT_EQ(RoundUp(8, 4), 8u);
   EXPECT_EQ(RoundUp(5, 0), 5u);
-  const unsigned char bytes[] = "AB";
-  std::string dump{HexDump(bytes, 2)};
-  EXPECT_NE(dump.find("41"), std::string::npos); // 'A' hex
+  const unsigned char s_Bytes[] = "AB";
+  std::string s_Dump{HexDump(s_Bytes, 2)};
+  EXPECT_NE(s_Dump.find("41"), std::string::npos); // 'A' hex
   // Non-printable bytes should be represented as '.' in the ASCII column
-  unsigned char buf[17];
+  unsigned char s_Buf[17]; // Flawfinder: ignore - Fixed-size test buffer, length is a compile-time constant
   for (int i{0}; i < 17; ++i) {
-    buf[i] = static_cast<unsigned char>(i);
+    s_Buf[i] = static_cast<unsigned char>(i);
   }
-  std::string more{HexDump(buf, 17)};
-  EXPECT_NE(more.find("00:"), std::string::npos);
-  EXPECT_NE(more.find("0F"), std::string::npos);
+  std::string s_More{HexDump(s_Buf, 17)};
+  EXPECT_NE(s_More.find("00:"), std::string::npos);
+  EXPECT_NE(s_More.find("0F"), std::string::npos);
 }
 
-// @brief Test @c Hex template for trimmed / padded / 0x-prefixed output as
+// @brief Test @c Hex template for trimmed/padded/0x-prefixed output as
 //        well as @c SemanticVersion comparison operators including multi-digit
 //        component parsing.
 TEST(Common, HexFormattingAndVersionComparison) {
@@ -168,37 +173,37 @@ TEST(Common, HexFormattingAndVersionComparison) {
   EXPECT_EQ(Hex<uint32_t>(0x10, true, false), "10");
   EXPECT_EQ(Hex<uint32_t>(0x10, false, true), "0x00000010");
 
-  SemanticVersion v1("1.2.3");
-  SemanticVersion v2("1.3.0");
-  EXPECT_TRUE(v1 < v2);
-  EXPECT_FALSE(v2 < v1);
-  EXPECT_FALSE(v1 == v2);
+  SemanticVersion s_V1("1.2.3");
+  SemanticVersion s_V2("1.3.0");
+  EXPECT_TRUE(s_V1 < s_V2);
+  EXPECT_FALSE(s_V2 < s_V1);
+  EXPECT_FALSE(s_V1 == s_V2);
 
   // Operator> is implemented in terms of operator<, make sure it behaves as
   // the logical inverse for all relevant pairs.
-  EXPECT_TRUE(v2 > v1);
-  EXPECT_FALSE(v1 > v2);
+  EXPECT_TRUE(s_V2 > s_V1);
+  EXPECT_FALSE(s_V1 > s_V2);
 
-  SemanticVersion v3("1.2.3");
-  EXPECT_TRUE(v1 == v3);
-  EXPECT_FALSE(v1 > v3); // Equal versions are not greater-than
-  EXPECT_FALSE(v1 > v1); // Reflexive check
+  SemanticVersion s_V3("1.2.3");
+  EXPECT_TRUE(s_V1 == s_V3);
+  EXPECT_FALSE(s_V1 > s_V3); // Equal versions are not greater-than
+  EXPECT_FALSE(s_V1 > s_V1); // Reflexive check
 
-  SemanticVersion v4("0.9.9");
-  EXPECT_TRUE(v4 < v1);
-  EXPECT_FALSE(v4 > v1);
+  SemanticVersion s_V4("0.9.9");
+  EXPECT_TRUE(s_V4 < s_V1);
+  EXPECT_FALSE(s_V4 > s_V1);
 
   // Verify parsing and comparison with multi-digit components
-  SemanticVersion v5("1.10.2");
-  SemanticVersion v6("1.9.12");
-  EXPECT_TRUE(v6 < v5); // 9 < 10 in minor
-  EXPECT_FALSE(v5 < v6);
-  EXPECT_TRUE(v5 > v6);
+  SemanticVersion s_V5("1.10.2");
+  SemanticVersion s_V6("1.9.12");
+  EXPECT_TRUE(s_V6 < s_V5); // 9 < 10 in minor
+  EXPECT_FALSE(s_V5 < s_V6);
+  EXPECT_TRUE(s_V5 > s_V6);
 
-  SemanticVersion v7("2.0.0");
-  SemanticVersion v8("2.0.10");
-  EXPECT_TRUE(v7 < v8);
-  EXPECT_FALSE(v8 < v7);
+  SemanticVersion s_V7("2.0.0");
+  SemanticVersion s_V8("2.0.10");
+  EXPECT_TRUE(s_V7 < s_V8);
+  EXPECT_FALSE(s_V8 < s_V7);
 }
 
 // ============================================================================
@@ -208,15 +213,15 @@ TEST(Common, HexFormattingAndVersionComparison) {
 // @brief Verify that @c WriteFile rejects null pointers, empty paths, and
 //        paths that resolve to a directory rather than a regular file.
 TEST(Common, WriteFileErrorsAndValidation) {
-  unsigned char sample[] = {0xAA};
+  unsigned char s_Sample[]{0xAA};
   // null pointer
   EXPECT_FALSE(WriteFile(nullptr, 1, "somepath"));
   // Empty path
-  EXPECT_FALSE(WriteFile(sample, sizeof(sample), ""));
+  EXPECT_FALSE(WriteFile(s_Sample, sizeof(s_Sample), ""));
   // Output path is directory
-  std::filesystem::path dir{makeTempPath("write_dir")};
-  std::filesystem::create_directory(dir);
-  EXPECT_FALSE(WriteFile(sample, sizeof(sample), dir.string()));
+  std::filesystem::path s_Dir{MakeTempPath("write_dir")};
+  std::filesystem::create_directory(s_Dir);
+  EXPECT_FALSE(WriteFile(s_Sample, sizeof(s_Sample), s_Dir.string()));
 }
 
 // ============================================================================
@@ -228,88 +233,88 @@ TEST(Common, WriteFileErrorsAndValidation) {
 // Creates a temporary directory tree with nested files, packs it into both an
 // in-memory ZIP and a file-based ZIP, then extracts the in-memory result to a
 // new directory and verifies that the original structure is reproduced. Error
-// paths (empty path, non-existent directory, null / zero-length buffers,
+// paths (empty path, non-existent directory, null/zero-length buffers,
 // corrupt data) are exercised as well.
 TEST(Common, ZipHelpers) {
   // Prepare a directory with some files
-  std::filesystem::path base{makeTempPath("ziptest_dir")};
-  // Ensure directory is completely empty (makeTempPath only removes non-
+  std::filesystem::path s_Base{MakeTempPath("ziptest_dir")};
+  // Ensure directory is completely empty (MakeTempPath only removes non-
   // directory or empty ones)
   try {
-    std::filesystem::remove_all(base);
+    std::filesystem::remove_all(s_Base);
   } catch (...) {
   }
-  std::filesystem::create_directories(base / "sub");
-  std::ofstream(base / "file.txt") << "hello";
-  std::ofstream(base / "sub" / "inner.txt") << "world";
+  std::filesystem::create_directories(s_Base / "sub");
+  std::ofstream(s_Base / "file.txt") << "hello";
+  std::ofstream(s_Base / "sub" / "inner.txt") << "world";
 
-  std::vector<unsigned char> zipdata;
-  EXPECT_TRUE(PackDirToZipMemory(base.string(), zipdata));
-  EXPECT_FALSE(PackDirToZipMemory("", zipdata));
-  EXPECT_FALSE(PackDirToZipMemory("nonexistent", zipdata));
+  std::vector<unsigned char> s_ZipData;
+  EXPECT_TRUE(PackDirToZipMemory(s_Base.string(), s_ZipData));
+  EXPECT_FALSE(PackDirToZipMemory("", s_ZipData));
+  EXPECT_FALSE(PackDirToZipMemory("nonexistent", s_ZipData));
 
-  std::string zipfile{base.string() + ".out.zip"};
-  EXPECT_TRUE(PackDirToZipFile(base.string(), zipfile));
-  EXPECT_FALSE(PackDirToZipFile("", zipfile));
-  EXPECT_FALSE(PackDirToZipFile(base.string(), ""));
-  EXPECT_FALSE(PackDirToZipFile("notadir", zipfile));
+  std::string s_ZipFile{s_Base.string() + ".out.zip"};
+  EXPECT_TRUE(PackDirToZipFile(s_Base.string(), s_ZipFile));
+  EXPECT_FALSE(PackDirToZipFile("", s_ZipFile));
+  EXPECT_FALSE(PackDirToZipFile(s_Base.string(), ""));
+  EXPECT_FALSE(PackDirToZipFile("notadir", s_ZipFile));
 
-  std::filesystem::path outdir{makeTempPath("ziptest_out")};
-  EXPECT_TRUE(ExtractZipMemoryToDir(zipdata.data(), zipdata.size(), outdir.string()));
-  EXPECT_TRUE(std::filesystem::exists(outdir / "file.txt"));
-  EXPECT_TRUE(std::filesystem::exists(outdir / "sub" / "inner.txt"));
+  std::filesystem::path s_OutDir{MakeTempPath("ziptest_out")};
+  EXPECT_TRUE(ExtractZipMemoryToDir(s_ZipData.data(), s_ZipData.size(), s_OutDir.string()));
+  EXPECT_TRUE(std::filesystem::exists(s_OutDir / "file.txt"));
+  EXPECT_TRUE(std::filesystem::exists(s_OutDir / "sub" / "inner.txt"));
 
-  EXPECT_FALSE(ExtractZipMemoryToDir(nullptr, 0, outdir.string()));
-  EXPECT_FALSE(ExtractZipMemoryToDir(zipdata.data(), 0, outdir.string()));
-  EXPECT_FALSE(ExtractZipMemoryToDir(zipdata.data(), 1, ""));
-  unsigned char bad[] = {0, 1, 2, 3};
-  EXPECT_FALSE(ExtractZipMemoryToDir(bad, sizeof(bad), outdir.string()));
+  EXPECT_FALSE(ExtractZipMemoryToDir(nullptr, 0, s_OutDir.string()));
+  EXPECT_FALSE(ExtractZipMemoryToDir(s_ZipData.data(), 0, s_OutDir.string()));
+  EXPECT_FALSE(ExtractZipMemoryToDir(s_ZipData.data(), 1, ""));
+  unsigned char s_Bad[]{0, 1, 2, 3};
+  EXPECT_FALSE(ExtractZipMemoryToDir(s_Bad, sizeof(s_Bad), s_OutDir.string()));
 
   // ZIP bomb protections
   // Create a directory containing a single file whose uncompressed size
   // exceeds the limit defined in common.h. Pack it and ensure extraction fails
   // early.
   {
-    std::filesystem::path bombdir{makeTempPath("zip_bomb")};
-    std::filesystem::create_directories(bombdir);
-    std::ofstream ofs(bombdir / "big.dat", std::ios::binary);
-    const uint64_t fill_size{c_MaxZipUncompressedSize_ + 1};
-    const std::string chunk(1024, 'A');
-    uint64_t written{0};
-    while (written < fill_size) {
-      uint64_t towrite{std::min<uint64_t>(chunk.size(), fill_size - written)};
-      ofs.write(chunk.data(), towrite);
-      written += towrite;
+    std::filesystem::path s_BombDir{MakeTempPath("zip_bomb")};
+    std::filesystem::create_directories(s_BombDir);
+    std::ofstream s_Ofs(s_BombDir / "big.dat", std::ios::binary);
+    const uint64_t s_FillSize{c_MaxZipUncompressedSize_ + 1};
+    const std::string s_Chunk(1024, 'A');
+    uint64_t s_Written{0};
+    while (s_Written < s_FillSize) {
+      uint64_t s_ToWrite{std::min<uint64_t>(s_Chunk.size(), s_FillSize - s_Written)};
+      s_Ofs.write(s_Chunk.data(), s_ToWrite);
+      s_Written += s_ToWrite;
     }
-    ofs.close();
+    s_Ofs.close();
 
-    std::vector<unsigned char> bombzip;
-    EXPECT_TRUE(PackDirToZipMemory(bombdir.string(), bombzip));
-    std::filesystem::path bombout{makeTempPath("zip_bomb_out")};
-    EXPECT_FALSE(ExtractZipMemoryToDir(bombzip.data(), bombzip.size(), bombout.string()));
+    std::vector<unsigned char> s_BombZip;
+    EXPECT_TRUE(PackDirToZipMemory(s_BombDir.string(), s_BombZip));
+    std::filesystem::path s_BombOut{MakeTempPath("zip_bomb_out")};
+    EXPECT_FALSE(ExtractZipMemoryToDir(s_BombZip.data(), s_BombZip.size(), s_BombOut.string()));
   }
 
   {
     // Total-size limit: two files whose combined size exceeds the cap.
-    std::filesystem::path bombdir2{makeTempPath("zip_bomb2")};
-    std::filesystem::create_directories(bombdir2);
-    const uint64_t half{c_MaxZipUncompressedSize_ / 2 + 1};
-    std::ofstream(bombdir2 / "a", std::ios::binary).write(std::string(half, 'X').data(), half);
-    std::ofstream(bombdir2 / "b", std::ios::binary).write(std::string(half, 'Y').data(), half);
-    std::vector<unsigned char> bombzip2;
-    EXPECT_TRUE(PackDirToZipMemory(bombdir2.string(), bombzip2));
-    std::filesystem::path bombout2{makeTempPath("zip_bomb_out2")};
-    EXPECT_FALSE(ExtractZipMemoryToDir(bombzip2.data(), bombzip2.size(), bombout2.string()));
+    std::filesystem::path s_BombDir2{MakeTempPath("zip_bomb2")};
+    std::filesystem::create_directories(s_BombDir2);
+    const uint64_t s_Half{c_MaxZipUncompressedSize_ / 2 + 1};
+    std::ofstream(s_BombDir2 / "a", std::ios::binary).write(std::string(s_Half, 'X').data(), s_Half);
+    std::ofstream(s_BombDir2 / "b", std::ios::binary).write(std::string(s_Half, 'Y').data(), s_Half);
+    std::vector<unsigned char> s_BombZip2;
+    EXPECT_TRUE(PackDirToZipMemory(s_BombDir2.string(), s_BombZip2));
+    std::filesystem::path s_BombOut2{MakeTempPath("zip_bomb_out2")};
+    EXPECT_FALSE(ExtractZipMemoryToDir(s_BombZip2.data(), s_BombZip2.size(), s_BombOut2.string()));
   }
 
   // Cleanup directories created during the test to avoid filesystem error
   try {
-    std::filesystem::remove_all(base);
+    std::filesystem::remove_all(s_Base);
   } catch (...) {
     // Ignore; test success doesn't depend on filesystem cleanup
   }
   try {
-    std::filesystem::remove_all(outdir);
+    std::filesystem::remove_all(s_OutDir);
   } catch (...) {
   }
 }
@@ -328,8 +333,8 @@ TEST(Common, IsPathSafe) {
   EXPECT_FALSE(IsPathSafe("/"));
 
   // Embedded NULL bytes are rejected.
-  std::string nullstr("bad\0name", 8);
-  EXPECT_FALSE(IsPathSafe(nullstr));
+  std::string s_NullStr("bad\0name", 8);
+  EXPECT_FALSE(IsPathSafe(s_NullStr));
 
   // Backslash separators are rejected.
   EXPECT_FALSE(IsPathSafe("back\\slash"));

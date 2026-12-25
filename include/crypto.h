@@ -45,11 +45,12 @@
 //
 // Callers invoke `GetOpenSsl()->Foo(...)`.
 
+#include <openssl/bn.h>          // BN_bin2bn, BN_new
 #include <openssl/evp.h>         // EVP_CIPHER_CTX_new, EVP_CIPHER_CTX_set_padding, EVP_DecryptFinal_ex, EVP_DecryptInit_ex, EVP_DecryptUpdate, EVP_DigestFinal_ex, EVP_DigestInit_ex, EVP_DigestSignFinal, EVP_DigestSignInit, EVP_DigestSignUpdate, EVP_DigestUpdate, EVP_DigestVerifyFinal, EVP_DigestVerifyInit, EVP_DigestVerifyUpdate, EVP_EncryptFinal_ex, EVP_EncryptInit_ex, EVP_EncryptUpdate, EVP_MAC_CTX_new, EVP_MAC_fetch, EVP_MAC_final, EVP_MAC_init, EVP_MAC_update, EVP_MD_CTX_new, EVP_PKEY_CTX_new, EVP_PKEY_CTX_new_from_name, EVP_PKEY_decrypt, EVP_PKEY_decrypt_init, EVP_PKEY_encrypt, EVP_PKEY_encrypt_init, EVP_PKEY_fromdata, EVP_PKEY_fromdata_init, EVP_PKEY_get_bits, EVP_PKEY_new
 #include <openssl/param_build.h> // OSSL_PARAM_BLD_new, OSSL_PARAM_BLD_push_BN, OSSL_PARAM_BLD_to_param
 #include <openssl/rand.h>        // RAND_bytes
 #include <openssl/rsa.h>         // EVP_PKEY_CTX_set_rsa_padding, RSA_NO_PADDING
-#include <openssl/types.h>       // BIGNUM, ENGINE, EVP_CIPHER_CTX, EVP_MAC, EVP_MAC_CTX, EVP_MD, EVP_MD_CTX, EVP_PKEY, EVP_PKEY_CTX, OSSL_LIB_CTX, OSSL_PARAM, OSSL_PARAM_BLD
+#include <openssl/types.h>       // BIGNUM, ENGINE, EVP_CIPHER, EVP_CIPHER_CTX, EVP_MAC, EVP_MAC_CTX, EVP_MD, EVP_MD_CTX, EVP_PKEY, EVP_PKEY_CTX, OSSL_LIB_CTX, OSSL_PARAM, OSSL_PARAM_BLD
 
 // Abstract interface for the subset of OpenSSL the project exercises.
 class OpenSslApi {
@@ -373,7 +374,7 @@ bool RsaPkcs1V15Sign(const unsigned char *p_Modulus, size_t p_ModulusLen, const 
 bool RsaPkcs1V15Verify(const unsigned char *p_Modulus, size_t p_ModulusLen, const unsigned char *p_PublicExponent, size_t p_PublicExponentLen, const unsigned char *p_Input, size_t p_InputLen, const unsigned char *p_Signature, size_t p_SignatureLen);
 
 /*
- * @brief Encrypts data with an RSA public key (raw / no-padding by default).
+ * @brief Encrypts data with an RSA public key (raw/no-padding by default).
  *
  * The no-padding mode (RSA_NO_PADDING) performs a raw RSA public-key
  * operation. Callers that need PKCS#1 v1.5 or OAEP can pass a different @p
@@ -403,7 +404,7 @@ bool RsaPkcs1V15Verify(const unsigned char *p_Modulus, size_t p_ModulusLen, cons
 bool RsaPublicEncrypt(const unsigned char *p_Modulus, size_t p_ModulusLen, const unsigned char *p_PublicExponent, size_t p_PublicExponentLen, const unsigned char *p_Input, size_t p_InputLen, std::vector<unsigned char> &p_Output, size_t p_OutputLen, int32_t p_Padding = RSA_NO_PADDING);
 
 /*
- * @brief Decrypts data with an RSA private key (raw / no-padding by default).
+ * @brief Decrypts data with an RSA private key (raw/no-padding by default).
  *
  * Constructs an RSA private key from the raw modulus and both exponents, then
  * decrypts @p p_Input - the exact inverse of RsaPublicEncrypt(). The no-
@@ -503,7 +504,7 @@ size_t AesDecryptCbc(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
 /*
  * @brief AES-XTS encryption (double-width key, tweak-based).
  *
- * XTS is designed for storage-level / block-level encryption. The key must be
+ * XTS is designed for storage-level/block-level encryption. The key must be
  * double the normal AES key size (e.g. 32 bytes for AES-128-XTS) because XTS
  * uses two independent sub-keys internally.
  *
@@ -512,7 +513,7 @@ size_t AesDecryptCbc(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
  * @param p_KeyLen
  *     Length of one sub-key in bytes (16 or 32). Supply twice this many bytes at p_Key.
  * @param p_Iv
- *     Tweak / sector number (16 bytes).
+ *     Tweak/sector number (16 bytes).
  * @param p_Input
  *     Plaintext.
  * @param p_InputLen
@@ -532,7 +533,7 @@ size_t AesEncryptXts(const unsigned char *p_Key, size_t p_KeyLen, const unsigned
 size_t AesDecryptXts(const unsigned char *p_Key, size_t p_KeyLen, const unsigned char *p_Iv, const unsigned char *p_Input, size_t p_InputLen, std::vector<unsigned char> &p_Output, int32_t p_Padding = 0);
 
 /*
- * @brief AES-CBC with Ciphertext Stealing (CBC-CTS / CS3) encryption.
+ * @brief AES-CBC with Ciphertext Stealing (CBC-CTS/CS3) encryption.
  *
  * CBC-CTS encrypts data so that the ciphertext is exactly the same length as
  * the plaintext, even when the plaintext is not a multiple of the block size.
@@ -624,7 +625,7 @@ bool HmacSha256(const unsigned char *p_Key, int32_t p_KeyLen, const unsigned cha
 /*
  * @brief Computes AES-CMAC (also known as OMAC1).
  *
- * CMAC (NIST SP 800-38B / RFC 4493) is a cipher-based MAC that operates on AES
+ * CMAC (NIST SP 800-38B/RFC 4493) is a cipher-based MAC that operates on AES
  * in CBC mode internally and produces a 16-byte tag.
  *
  * @param p_Key
@@ -842,7 +843,7 @@ private:
 
 /*
  * @brief Streaming AES-CBC-CTS encryptor/decryptor (incremental
- *        AesEncryptCbcCts() / AesDecryptCbcCts()).
+ *        AesEncryptCbcCts()/AesDecryptCbcCts()).
  *
  * Unlike RFC-style ciphertext stealing, this project's CBC-CTS variant needs
  * no lookahead: every full block is plain CBC (encrypt: XOR with the chaining

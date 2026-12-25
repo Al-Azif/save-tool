@@ -17,35 +17,43 @@
  *                    ./roundtrip_test <save_file> <sealed_key_file> <keys_json>
  */
 
+// Self
+
 // C
-#include <cstdint>
-#include <cstdlib>
-#include <cstring>
 
 // C++
-#include <algorithm>
-#include <filesystem>
-#include <fstream>
-#include <functional>
-#include <iomanip>
-#include <iostream>
-#include <map>
-#include <sstream>
-#include <string>
-#include <vector>
+#include <algorithm>  // std::min, std::sort
+#include <cstddef>    // size_t
+#include <cstdint>    // int64_t, uint16_t, uint32_t, uint64_t
+#include <cstring>    // std::memcmp, std::memmove, std::memset
+#include <exception>  // std::exception
+#include <filesystem> // std::filesystem::create_directories, std::filesystem::recursive_directory_iterator, std::filesystem::relative, std::filesystem::remove_all
+#include <fstream>    // std::ifstream, std::ofstream
+#include <functional> // std::function
+#include <iomanip>    // std::setfill, std::setw
+#include <ios>        // std::dec, std::hex, std::ios::binary
+#include <iostream>   // std::cerr
+#include <iterator>   // std::istreambuf_iterator
+#include <map>        // std::map
+#include <ostream>    // std::endl
+#include <sstream>    // std::stringstream
+#include <string>     // std::string
+#include <utility>    // std::move
+#include <vector>     // std::vector
 
 // Other libraries
-#include <gflags/gflags.h>
-#include <glog/logging.h>
+#include <glog/logging.h> // FLAGS_logtostderr, FLAGS_v, google::InitGoogleLogging
 
 // This Project's
-#include "common.h"
-#include "crypto.h"
-#include "key_store.h"
-#include "mapped_buffer.h"
-#include "pfs.h"
-#include "save_data.h"
-#include "sealed_key.h"
+#include "crypto.h"        // AesDecryptCbcCts
+#include "key_store.h"     // key_store::GetKeyData, key_store::LoadKeyStore
+#include "mapped_buffer.h" // MappedBuffer
+#include "pfs.h"           // pfs::ilog2_64, pfs::pfs_block32, pfs::pfs_block64, pfs::pfs_context, pfs::pfs_dinode, pfs::PFS_ENTRY_DIRECTORY, pfs::PFS_ENTRY_PARENT, pfs::PFS_ENTRY_THIS, pfs::pfs_entry_type, pfs::pfs_format, pfs::PFS_FORMAT_32, pfs::PFS_FORMAT_32_SIGNED, pfs::PFS_FORMAT_64, pfs::PFS_FORMAT_64_SIGNED, pfs::pfs_header, pfs::pfs_sblock32, pfs::pfs_sblock64, pfs::PfsBlockLayoutMap, pfs::PfsCreateImage, pfs::PfsExplicitBlockLayout, pfs::PfsFileRead, pfs::PfsGetBlockList, pfs::PfsGetDinode, pfs::PfsParseDirEntries, pfs::PfsParseSuperRootDirectory, pfs::PfsReadBlocks, PFS_DINODE32_STRUCT_SIZE, PFS_DINODE64_STRUCT_SIZE, PFS_DINODE_TOP_STRUCT_SIZE, PFS_ENCDEC_SECTOR_SIZE, PFS_ENCDEC_SECTOR_SIZE_SHIFT, PFS_MODE_ENCRYPTED_FLAG, PFS_MODE_FORMAT_MASK, PFS_MODE_SIGNED_FLAG, PFS_SDINODE32_STRUCT_SIZE, PFS_SDINODE64_STRUCT_SIZE
+#include "save_data.h"     // save_data::Decrypt, save_data::Encrypt, save_data::encrypt_context, save_data::GenerateEncryptionKey, save_data::GenerateSigningKey, save_data::sd_auth_code, SD_AUTH_CODE_OFFSET
+#include "sealed_key.h"    // sealed_key::Decrypt
+
+// Banned
+#include "../external/banned/banned.h"
 
 #define KEYMGR_AES_KEY_SIZE 0x10
 #define SEALED_KEY_ENCRYPTED_KEY_SIZE 0x20
@@ -70,7 +78,8 @@ static void DumpDiff(const unsigned char *a, const unsigned char *b, size_t tota
     // Count all differences
     size_t total_diffs = 0;
     for (size_t i = 0; i < total; ++i) {
-      if (a[i] != b[i]) ++total_diffs;
+      if (a[i] != b[i])
+        ++total_diffs;
     }
     std::cerr << "  ... and " << (total_diffs - count) << " more differences (total: " << total_diffs << ")" << std::endl;
   }
@@ -381,7 +390,8 @@ int main(int argc, char *argv[]) {
       for (size_t i = 0; i < std::min(blocklist.size(), static_cast<size_t>(20)); ++i) {
         std::cerr << blocklist[i] << " ";
       }
-      if (blocklist.size() > 20) std::cerr << "...";
+      if (blocklist.size() > 20)
+        std::cerr << "...";
       std::cerr << std::endl;
     }
 
@@ -390,11 +400,9 @@ int main(int argc, char *argv[]) {
       std::vector<unsigned char> dirdata(dinode.size, 0);
       if (pfs::PfsFileRead(work_ctx, &dinode, blocklist, dinode.size, 0, dirdata.data(), dinode.size)) {
         std::cerr << "    dir entries:" << std::endl;
-        pfs::PfsParseDirEntries(work_ctx, dirdata.data(), dinode.size,
-          [](pfs::pfs_context &, uint32_t e_ino, pfs::pfs_entry_type e_type, const std::string &e_name) -> bool {
+        pfs::PfsParseDirEntries(work_ctx, dirdata.data(), dinode.size, [](pfs::pfs_context &, uint32_t e_ino, pfs::pfs_entry_type e_type, const std::string &e_name) -> bool {
             std::cerr << "      ino=" << e_ino << " type=" << static_cast<int>(e_type) << " name=\"" << e_name << "\"" << std::endl;
-            return true;
-          });
+            return true; });
       }
     }
 
@@ -404,8 +412,8 @@ int main(int argc, char *argv[]) {
       std::vector<uint64_t> sorted_bl(blocklist);
       std::sort(sorted_bl.begin(), sorted_bl.end());
       for (size_t i = 1; i < sorted_bl.size(); ++i) {
-        if (sorted_bl[i] - sorted_bl[i-1] > 1) {
-          for (uint64_t gap = sorted_bl[i-1]+1; gap < sorted_bl[i]; ++gap) {
+        if (sorted_bl[i] - sorted_bl[i - 1] > 1) {
+          for (uint64_t gap = sorted_bl[i - 1] + 1; gap < sorted_bl[i]; ++gap) {
             std::cerr << "      gap block: " << gap << std::endl;
           }
         }
@@ -416,7 +424,8 @@ int main(int argc, char *argv[]) {
       std::cerr << "    block_count: " << dinode.sdi32.block_count << " direct_blocks: ";
       for (int db = 0; db < 12; ++db) {
         uint32_t bno = dinode.sdi32.direct_blocks[db].block_no;
-        if (bno != 0) std::cerr << bno << " ";
+        if (bno != 0)
+          std::cerr << bno << " ";
       }
       std::cerr << std::endl;
       for (int ib = 0; ib < 5; ++ib) {
@@ -477,8 +486,7 @@ int main(int argc, char *argv[]) {
           }
           return true;
         });
-      dir_child_order[dir_path] = child_names;
-    };
+      dir_child_order[dir_path] = child_names; };
 
     build_maps(1, "");
   }
@@ -491,7 +499,8 @@ int main(int argc, char *argv[]) {
   for (const auto &kv : dir_child_order) {
     std::cerr << "  \"" << (kv.first.empty() ? "<uroot>" : kv.first) << "\" -> [";
     for (size_t i = 0; i < kv.second.size(); ++i) {
-      if (i > 0) std::cerr << ", ";
+      if (i > 0)
+        std::cerr << ", ";
       std::cerr << kv.second[i];
     }
     std::cerr << "]" << std::endl;
@@ -502,11 +511,14 @@ int main(int argc, char *argv[]) {
   for (uint32_t ino = 0; ino < 16; ++ino) {
     pfs::pfs_dinode dinode;
     std::memset(&dinode, 0, sizeof(dinode));
-    if (!pfs::PfsGetDinode(work_ctx, ino, &dinode)) continue;
-    if (dinode.mode == 0 && ino >= 6) continue; // Unused inode
+    if (!pfs::PfsGetDinode(work_ctx, ino, &dinode))
+      continue;
+    if (dinode.mode == 0 && ino >= 6)
+      continue; // Unused inode
 
     std::vector<uint64_t> bl;
-    if (!pfs::PfsGetBlockList(work_ctx, &dinode, bl)) continue;
+    if (!pfs::PfsGetBlockList(work_ctx, &dinode, bl))
+      continue;
 
     pfs::PfsExplicitBlockLayout lay;
     lay.data_blocks = bl;
@@ -530,7 +542,8 @@ int main(int argc, char *argv[]) {
             size_t ptrs_per = orig_block_size / sizeof(pfs::pfs_sblock32);
             for (size_t j = 0; j < ptrs_per; ++j) {
               uint32_t l0_blk = reinterpret_cast<pfs::pfs_sblock32 *>(l1_buf.data())[j].block_no;
-              if (l0_blk == 0) break;
+              if (l0_blk == 0)
+                break;
               lay.indirect_blocks.push_back(l0_blk);
             }
             // Finally add the level-1 block itself
@@ -551,13 +564,16 @@ int main(int argc, char *argv[]) {
   for (const auto &[ino, layout] : block_layout) {
     std::cerr << "  ino " << ino << ": data_blocks=[";
     for (size_t i = 0; i < std::min(layout.data_blocks.size(), (size_t)5); ++i) {
-      if (i) std::cerr << ",";
+      if (i)
+        std::cerr << ",";
       std::cerr << layout.data_blocks[i];
     }
-    if (layout.data_blocks.size() > 5) std::cerr << "... (" << layout.data_blocks.size() << " total)";
+    if (layout.data_blocks.size() > 5)
+      std::cerr << "... (" << layout.data_blocks.size() << " total)";
     std::cerr << "] indirect=[";
     for (size_t i = 0; i < layout.indirect_blocks.size(); ++i) {
-      if (i) std::cerr << ",";
+      if (i)
+        std::cerr << ",";
       std::cerr << layout.indirect_blocks[i];
     }
     std::cerr << "]" << std::endl;
@@ -664,7 +680,7 @@ int main(int argc, char *argv[]) {
     std::vector<unsigned char> hdr_data_iv;
     try {
       hdr_data_key = key_store::GetKeyData("SAVE_DATA", "HDR_DATA_KEY");
-      hdr_data_iv  = key_store::GetKeyData("SAVE_DATA", "HDR_DATA_IV");
+      hdr_data_iv = key_store::GetKeyData("SAVE_DATA", "HDR_DATA_IV");
     } catch (const std::exception &e) {
       std::cerr << "Failed to get HDR_DATA_KEY/IV: " << e.what() << std::endl;
       return 1;
@@ -686,12 +702,9 @@ int main(int argc, char *argv[]) {
   // by Encrypt when copy_ctr < 0.
   {
     size_t ac_size = sizeof(save_data::sd_auth_code);
-    if (original_save.size() >= SD_AUTH_CODE_OFFSET + ac_size &&
-        new_image.size() >= SD_AUTH_CODE_OFFSET + ac_size) {
-      std::memmove(new_image.data() + SD_AUTH_CODE_OFFSET,
-                   original_save.data() + SD_AUTH_CODE_OFFSET, ac_size);
-      std::cerr << "Patched auth_code block from original (0x" << std::hex
-                << SD_AUTH_CODE_OFFSET << ", " << std::dec << ac_size << " bytes)" << std::endl;
+    if (original_save.size() >= SD_AUTH_CODE_OFFSET + ac_size && new_image.size() >= SD_AUTH_CODE_OFFSET + ac_size) {
+      std::memmove(new_image.data() + SD_AUTH_CODE_OFFSET, original_save.data() + SD_AUTH_CODE_OFFSET, ac_size);
+      std::cerr << "Patched auth_code block from original (0x" << std::hex << SD_AUTH_CODE_OFFSET << ", " << std::dec << ac_size << " bytes)" << std::endl;
     } else {
       std::cerr << "Warning: image too small for auth_code patching" << std::endl;
     }
@@ -756,7 +769,7 @@ int main(int argc, char *argv[]) {
   pfs::pfs_header *pt_hdr = reinterpret_cast<pfs::pfs_header *>(orig_plaintext.data());
 
   std::cerr << "\nHeader comparison:" << std::endl;
-  std::cerr << "  version:     orig=" << pt_hdr->version       << " new=" << new_hdr->version << std::endl;
+  std::cerr << "  version:     orig=" << pt_hdr->version << " new=" << new_hdr->version << std::endl;
   std::cerr << "  magic:       orig=0x" << std::hex << pt_hdr->magic << " new=0x" << new_hdr->magic << std::dec << std::endl;
   std::cerr << "  id[0]:       orig=0x" << std::hex << pt_hdr->id[0] << " new=0x" << new_hdr->id[0] << std::dec << std::endl;
   std::cerr << "  id[1]:       orig=0x" << std::hex << pt_hdr->id[1] << " new=0x" << new_hdr->id[1] << std::dec << std::endl;
@@ -767,14 +780,14 @@ int main(int argc, char *argv[]) {
   std::cerr << "  mode:        orig=0x" << std::hex << pt_hdr->mode << " new=0x" << new_hdr->mode << std::dec << std::endl;
   std::cerr << "  unk:         orig=0x" << std::hex << pt_hdr->unk << " new=0x" << new_hdr->unk << std::dec << std::endl;
   std::cerr << "  block_size:  orig=0x" << std::hex << pt_hdr->basic_block_size << " new=0x" << new_hdr->basic_block_size << std::dec << std::endl;
-  std::cerr << "  nbackup:     orig=" << pt_hdr->nbackup       << " new=" << new_hdr->nbackup << std::endl;
-  std::cerr << "  nblock:      orig=" << pt_hdr->nblock        << " new=" << new_hdr->nblock << std::endl;
-  std::cerr << "  dinode_cnt:  orig=" << pt_hdr->dinode_count  << " new=" << new_hdr->dinode_count << std::endl;
+  std::cerr << "  nbackup:     orig=" << pt_hdr->nbackup << " new=" << new_hdr->nbackup << std::endl;
+  std::cerr << "  nblock:      orig=" << pt_hdr->nblock << " new=" << new_hdr->nblock << std::endl;
+  std::cerr << "  dinode_cnt:  orig=" << pt_hdr->dinode_count << " new=" << new_hdr->dinode_count << std::endl;
   std::cerr << "  data_blk_cnt: orig=" << pt_hdr->data_block_count << " new=" << new_hdr->data_block_count << std::endl;
   std::cerr << "  dinode_blk_cnt: orig=" << pt_hdr->dinode_block_count << " new=" << new_hdr->dinode_block_count << std::endl;
   std::cerr << "  sr_dir_ino:  orig=" << pt_hdr->super_root_dir_ino << " new=" << new_hdr->super_root_dir_ino << std::endl;
-  std::cerr << "  sd_key_ver:  orig=" << pt_hdr->sd_key_ver    << " new=" << new_hdr->sd_key_ver << std::endl;
-  std::cerr << "  crypt_seed:  orig=" << HexStr(pt_hdr->crypt_seed, 16)  << " new=" << HexStr(new_hdr->crypt_seed, 16) << std::endl;
+  std::cerr << "  sd_key_ver:  orig=" << pt_hdr->sd_key_ver << " new=" << new_hdr->sd_key_ver << std::endl;
+  std::cerr << "  crypt_seed:  orig=" << HexStr(pt_hdr->crypt_seed, 16) << " new=" << HexStr(new_hdr->crypt_seed, 16) << std::endl;
 
   // Compare plaintext data blocks (skip header which has metadata differences)
   size_t compare_size = std::min(orig_plaintext.size(), new_image.size());
@@ -784,10 +797,12 @@ int main(int argc, char *argv[]) {
   uint64_t used_block_count_pt = 0;
   for (const auto &[ino, layout] : block_layout) {
     for (uint64_t b : layout.data_blocks) {
-      if (b + 1 > used_block_count_pt) used_block_count_pt = b + 1;
+      if (b + 1 > used_block_count_pt)
+        used_block_count_pt = b + 1;
     }
     for (uint64_t b : layout.indirect_blocks) {
-      if (b + 1 > used_block_count_pt) used_block_count_pt = b + 1;
+      if (b + 1 > used_block_count_pt)
+        used_block_count_pt = b + 1;
     }
   }
   used_block_count_pt += 3; // Account for pre-allocated signing overflow blocks
@@ -815,14 +830,21 @@ int main(int argc, char *argv[]) {
       if (!is_padding) {
         bool our_zero = true;
         for (size_t i = 0; i < chunk; ++i) {
-          if (new_image[off + i] != 0) { our_zero = false; break; }
+          if (new_image[off + i] != 0) {
+            our_zero = false;
+            break;
+          }
         }
         is_signing = our_zero; // If our block is zero but original has data, it's signing
       }
 
-      if (is_padding) { ++diff_padding; }
-      else if (is_signing) { ++diff_signing; }
-      else { diff_data_block_ids.push_back(blk); }
+      if (is_padding) {
+        ++diff_padding;
+      } else if (is_signing) {
+        ++diff_signing;
+      } else {
+        diff_data_block_ids.push_back(blk);
+      }
 
       if (diff_blocks < 5 && !is_padding && !is_signing) {
         std::cerr << "\nDiffering DATA block " << blk << " (offset 0x" << std::hex << off << std::dec << "):" << std::endl;
@@ -849,14 +871,16 @@ int main(int argc, char *argv[]) {
     if (!diff_data_block_ids.empty()) {
       std::cerr << "  Data block IDs: ";
       for (size_t i = 0; i < diff_data_block_ids.size(); ++i) {
-        if (i > 0) std::cerr << ", ";
+        if (i > 0)
+          std::cerr << ", ";
         std::cerr << diff_data_block_ids[i];
       }
       std::cerr << std::endl;
     }
     std::cerr << "All differing block IDs: ";
     for (size_t i = 0; i < diff_block_ids.size(); ++i) {
-      if (i > 0) std::cerr << ", ";
+      if (i > 0)
+        std::cerr << ", ";
       std::cerr << diff_block_ids[i];
     }
     std::cerr << std::endl;
@@ -890,10 +914,12 @@ int main(int argc, char *argv[]) {
     uint64_t max_blk = 0;
     for (const auto &[ino, layout] : block_layout) {
       for (uint64_t b : layout.data_blocks) {
-        if (b + 1 > max_blk) max_blk = b + 1;
+        if (b + 1 > max_blk)
+          max_blk = b + 1;
       }
       for (uint64_t b : layout.indirect_blocks) {
-        if (b + 1 > max_blk) max_blk = b + 1;
+        if (b + 1 > max_blk)
+          max_blk = b + 1;
       }
     }
     // Add 3 pre-allocated signing overflow blocks after the last used block.
