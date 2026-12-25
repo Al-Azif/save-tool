@@ -44,6 +44,7 @@
 // ============================================================================
 class MockOpenSsl : public OpenSslApi {
 public:
+  MOCK_METHOD(bool, DigestMatches, (const unsigned char *, const unsigned char *, size_t), (override));
   MOCK_METHOD(BIGNUM *, BnBin2bn, (const unsigned char *s, int len, BIGNUM *ret), (override));
   MOCK_METHOD(EVP_MD_CTX *, EvpMdCtxNew, (), (override));
   MOCK_METHOD(EVP_PKEY *, EvpPkeyNew, (), (override));

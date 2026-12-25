@@ -46,6 +46,7 @@
 // Callers invoke `GetOpenSsl()->Foo(...)`.
 
 #include <openssl/bn.h>          // BN_bin2bn, BN_new
+#include <openssl/crypto.h>      // CRYPTO_memcmp
 #include <openssl/evp.h>         // EVP_CIPHER_CTX_new, EVP_CIPHER_CTX_set_padding, EVP_DecryptFinal_ex, EVP_DecryptInit_ex, EVP_DecryptUpdate, EVP_DigestFinal_ex, EVP_DigestInit_ex, EVP_DigestSignFinal, EVP_DigestSignInit, EVP_DigestSignUpdate, EVP_DigestUpdate, EVP_DigestVerifyFinal, EVP_DigestVerifyInit, EVP_DigestVerifyUpdate, EVP_EncryptFinal_ex, EVP_EncryptInit_ex, EVP_EncryptUpdate, EVP_MAC_CTX_new, EVP_MAC_fetch, EVP_MAC_final, EVP_MAC_init, EVP_MAC_update, EVP_MD_CTX_new, EVP_PKEY_CTX_new, EVP_PKEY_CTX_new_from_name, EVP_PKEY_decrypt, EVP_PKEY_decrypt_init, EVP_PKEY_encrypt, EVP_PKEY_encrypt_init, EVP_PKEY_fromdata, EVP_PKEY_fromdata_init, EVP_PKEY_get_bits, EVP_PKEY_new
 #include <openssl/param_build.h> // OSSL_PARAM_BLD_new, OSSL_PARAM_BLD_push_BN, OSSL_PARAM_BLD_to_param
 #include <openssl/rand.h>        // RAND_bytes
@@ -56,6 +57,9 @@
 class OpenSslApi {
 public:
   virtual ~OpenSslApi() = default;
+
+  // Compare authentication tags without branching on individual bytes.
+  virtual bool DigestMatches(const unsigned char *, const unsigned char *, size_t) = 0;
 
   // Object allocation
   virtual BIGNUM *BnBin2bn(const unsigned char *, int, BIGNUM *) = 0;
@@ -122,6 +126,9 @@ public:
 // ============================================================================
 class RealOpenSsl : public OpenSslApi {
 public:
+  bool DigestMatches(const unsigned char *a, const unsigned char *b, size_t len) override {
+    return ::CRYPTO_memcmp(a, b, len) == 0;
+  }
   BIGNUM *BnBin2bn(const unsigned char *s, int len, BIGNUM *ret) override {
     return ::BN_bin2bn(s, len, ret);
   }

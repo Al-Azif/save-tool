@@ -20,9 +20,9 @@
 #include <cstdio>     // std::remove, std::rename
 #include <cstring>    // std::memcmp, std::memmove
 #include <filesystem> // std::filesystem::filesystem_error, std::filesystem::path
-#include <string>  // std::string, std::string::npos
-#include <utility> // std::move
-#include <vector>  // std::vector
+#include <string>     // std::string, std::string::npos
+#include <utility>    // std::move
+#include <vector>     // std::vector
 
 // Other libraries
 #include <glog/logging.h>   // LOG, PLOG
@@ -539,7 +539,7 @@ bool CreateSealedKey(const Bytes &p_RawKeyMaterial, uint32_t p_Version, Bytes &p
   }
   std::array<unsigned char, c_BlockSize> s_Iv{};
   Bytes s_Sealed;
-  if (RAND_bytes(s_Iv.data(), static_cast<int>(s_Iv.size())) != 1 || !sealed_key::Encrypt(p_RawKeyMaterial.data(), p_RawKeyMaterial.size(), s_Iv.data(), p_Version, s_Sealed)) {
+  if (RAND_bytes(s_Iv.data(), static_cast<int>(s_Iv.size())) != 1 || !sealed_key::Encrypt(p_RawKeyMaterial.data(), p_RawKeyMaterial.size(), s_Iv.data(), s_Iv.size(), p_Version, s_Sealed)) {
     LOG(ERROR) << "Failed to create sealed key";
     return false;
   }
