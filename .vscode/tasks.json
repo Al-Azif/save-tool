@@ -33,7 +33,7 @@
       "command": "bash",
       "args": [
         "-c",
-        "rm -rf CMakeCache.txt CMakeFiles/ Makefile bin/ build/ cmake_install.cmake compile_commands.json pvs-studio.log src/CMakeFiles/ src/Makefile src/cmake_install.cmake src/libSAVE.a tests/CMakeFiles/ tests/Makefile tests/cmake_install.cmake 2>/dev/null || true"
+        "rm -rf CMakeCache.txt CMakeFiles/ Makefile bin/ build/ cmake_install.cmake compile_commands.json src/CMakeFiles/ src/Makefile src/cmake_install.cmake src/libSAVE.a tests/CMakeFiles/ tests/Makefile tests/cmake_install.cmake 2>/dev/null || true"
       ],
       "group": "build",
       "presentation": {
@@ -92,39 +92,12 @@
       "problemMatcher": []
     },
     {
-      "label": "Run PVS-Studio (Skip Cleanup)",
-      "type": "shell",
-      "command": "cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=On . && pvs-studio-analyzer analyze -f compile_commands.json -o pvs-studio.log -e external/ -e tests/ -j$(nproc) && plog-converter -a GA:1,2 -t json pvs-studio.log -d V1042 -o pvs-report.json && plog-converter -a GA:1,2 -t fullhtml pvs-studio.log -d V1042 -o pvs-report/",
-      "group": "test",
-      "presentation": {
-        "reveal": "never",
-        "panel": "shared",
-        "close": true
-      },
-      "problemMatcher": []
-    },
-    {
-      "label": "Run PVS-Studio",
-      "dependsOrder": "sequence",
-      "dependsOn": [
-        "Run PVS-Studio (Skip Cleanup)",
-        "Cleanup Build"
-      ],
-      "group": "test",
-      "presentation": {
-        "reveal": "never",
-        "panel": "shared",
-        "close": true
-      },
-      "problemMatcher": []
-    },
-    {
       "label": "Cleanup Coverage/Testing",
       "type": "shell",
       "command": "bash",
       "args": [
         "-c",
-        "rm -rf *.profraw *.profdata coverage_html/ coverage.txt cppcheck.log CTestTestfile.cmake flawfinder_include.log flawfinder_src.log flawfinder_tests.log pvs-report/ pvs-report.json Testing/ tests/CTestTestfile.cmake 2>/dev/null || true"
+        "rm -rf *.profraw *.profdata coverage_html/ coverage.txt cppcheck.log CTestTestfile.cmake flawfinder_include.log flawfinder_src.log flawfinder_tests.log Testing/ tests/CTestTestfile.cmake 2>/dev/null || true"
       ],
       "group": "test",
       "presentation": {
@@ -172,8 +145,7 @@
       "dependsOn": [
         "Run clang-format",
         "Run Flawfinder",
-        "Run Cppcheck",
-        "Run PVS-Studio"
+        "Run Cppcheck"
       ],
       "group": {
         "kind": "test",

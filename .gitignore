@@ -31,15 +31,6 @@
 /flawfinder_src.log
 /flawfinder_tests.log
 
-# Static analysis artifacts
-*.PVS-Studio-*.i.tmp
-*.PVS-Studio.cfg
-*.PVS-Studio.i
-/compile_commands.json
-/pvs-studio.log
-/pvs-report.json
-/pvs-report/
-
 # Coverage/Testing artifacts
 /*.profraw
 /*.profdata

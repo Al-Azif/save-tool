@@ -16,6 +16,7 @@ set(TEST_SOURCES
     common_test.cc
     key_store_fallback_test.cc
     key_store_test.cc
+    mapped_buffer_test.cc
     save_data_controller_test.cc
     sealed_key_test.cc
     pfs_test.cc

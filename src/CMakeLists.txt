@@ -22,6 +22,7 @@ add_library(SAVE
     ${CMAKE_SOURCE_DIR}/src/sfo.cc
 )
 
+target_link_libraries(SAVE PRIVATE ZLIB::ZLIB)
 target_compile_definitions(SAVE PRIVATE APP_VERSION="${PROJECT_VERSION}")
 
 add_executable(main ${CMAKE_SOURCE_DIR}/src/main.cc)
@@ -29,7 +30,6 @@ target_link_libraries(main SAVE)
 
 target_link_libraries(main glog::glog)
 target_link_libraries(main gflags)
-target_link_libraries(main ZLIB::ZLIB)
 target_link_libraries(main "-lzip") # TODO: Don't use direct flag
 target_link_libraries(main Drogon::Drogon)
 if(CMAKE_CRYPTO_LIB STREQUAL "OpenSSL")

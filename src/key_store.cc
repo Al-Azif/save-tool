@@ -1,257 +1,196 @@
-// This is an open source non-commercial project. Dear PVS-Studio, please check it.
-// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
-
 /*
  * File: key_store.cc
  *
- * Summary:
- *     Thread-safe JSON key-store loader.
- *
- * Description:
- *     Implements LoadKeyStore(), which reads and validates a JSON key file
- *     from disk and publishes it atomically so that reader threads never see a
- *     partially-loaded store. Uses mutex plus atomic_store for single-writer/
- *     multi-reader pattern. Failed reloads replace the store with a null
- *     sentinel.
- *
- * Responsibilities:
- *     - File validation (existence, size, permissions)
- *     - JSON parsing with trailing-data check
- *     - Atomic publish of parsed key store
- *     - Diagnostic logging on open failures
- *
- * Notes:
- *     The null-keystore sentinel ensures failed reloads do not leave stale
- *     data. File size is checked against `c_MaxKeystoreSize_` from the header.
+ * Validate a bounded JSON document before publishing it to concurrent readers.
  */
 
 // Self
 #include "key_store.h"
 
 // C
-#if defined(_WIN32)
-#include <io.h> // _access
-// @brief Access-mode constant for read permission on Windows.
-constexpr int c_AccessReadOk_{4};
-// @brief Portable wrapper around `_access()` on Windows.
-inline int CheckFileAccess(const char *p_Path, int p_Mode) noexcept {
-  return access(p_Path, p_Mode); // Flawfinder: ignore - access() is used *only* for diagnostic logging after an ifstream open has already failed. We do not make any security decision based on its result, so the TOCTOU race warning is not relevant.
-}
-#else
-#include <unistd.h> // access, R_OK
-// @brief Access-mode constant for read permission on POSIX systems.
-constexpr int c_AccessReadOk_{R_OK};
-// @brief Portable wrapper around `access()` on POSIX systems.
-inline int CheckFileAccess(const char *p_Path, int p_Mode) noexcept {
-  return access(p_Path, p_Mode); // Flawfinder: ignore - access() is used *only* for diagnostic logging after an ifstream open has already failed. We do not make any security decision based on its result, so the TOCTOU race warning is not relevant.
-}
+#if !defined(_WIN32)
+#include <fcntl.h>    // O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, open
+#include <sys/stat.h> // fstat, S_ISREG, stat
+#include <unistd.h>   // close, read
 #endif
 
 // C++
-#include <cctype>       // std::isspace
-#include <cerrno>       // errno
-#include <cstdint>      // uintmax_t
-#include <cstring>      // std::strerror
-#include <exception>    // std::exception
-#include <filesystem>   // std::filesystem::exists, std::filesystem::file_size, std::filesystem::filesystem_error, std::filesystem::is_regular_file, std::filesystem::perms, std::filesystem::perms::group_read, std::filesystem::perms::none, std::filesystem::perms::others_read, std::filesystem::perms::owner_read, std::filesystem::status
-#include <fstream>      // std::ifstream
-#include <ios>          // std::ios::binary, std::ios::in
-#include <memory>       // std::atomic_load, std::atomic_store, std::make_shared, std::shared_ptr
-#include <mutex>        // std::lock_guard, std::mutex
-#include <sstream>      // std::ostringstream
-#include <string>       // std::string
-#include <system_error> // std::error_code
-#include <utility>      // std::move
+#include <algorithm>     // std::find
+#include <cerrno>        // EINTR, errno
+#include <cstddef>       // size_t
+#include <cstdint>       // uintmax_t
+#include <filesystem>    // std::filesystem::file_size, std::filesystem::is_regular_file, std::filesystem::path, std::filesystem::path::string_type::npos, std::filesystem::path::value_type, std::filesystem::symlink_status
+#if defined(_WIN32)
+#include <fstream>       // std::ifstream
+#include <ios>           // std::ios::binary, std::streamsize
+#endif
+#include <memory>        // std::atomic_load, std::atomic_store, std::make_shared, std::shared_ptr
+#include <mutex>         // std::lock_guard, std::mutex
+#include <string>        // std::string
+#include <unordered_set> // std::unordered_set
+#include <utility>       // std::move
+#include <vector>        // std::vector
 
 // Other libraries
-#include <glog/logging.h> // LOG
+#include "nlohmann/json.hpp" // nlohmann::json, nlohmann::json::parse, nlohmann::json::parse_error, nlohmann::json::parse_event_t
+#include <glog/logging.h>    // LOG, PLOG
 
 // This Project's
-#include "nlohmann/json.hpp" // nlohmann::json, nlohmann::json::parse, nlohmann::json::parse_error
 
 // Banned
-#include "../external/banned/banned.h"
+#include "banned.h"
 
 namespace key_store {
+namespace {
 
-// ============================================================================
-// Module-level state
-// ============================================================================
+const std::shared_ptr<nlohmann::json> c_EmptyStore_{std::make_shared<nlohmann::json>(nullptr)};
 
-// @brief The active key store. Always accessed via std::atomic_load /
-//        std::atomic_store so that readers never see a torn pointer.
-std::shared_ptr<nlohmann::json> m_KeyStore{std::make_shared<nlohmann::json>(nullptr)};
+std::shared_ptr<nlohmann::json> Parse(const unsigned char *p_Data, size_t p_Len) {
+  if (!p_Data || !p_Len || p_Len > c_MaxKeyStoreSize_) {
+    LOG(ERROR) << "Invalid key store buffer or byte count " << p_Len;
+    return {};
+  }
 
-// @brief Guards concurrent calls to LoadKeyStore().
-std::mutex m_KeyStoreLoadMutex;
+  // The JSON lexer can treat a raw NUL as end of input. Reject it even
+  // after a complete document so that trailing bytes cannot be ignored.
+  if (std::find(p_Data, p_Data + p_Len, 0) != p_Data + p_Len) {
+    LOG(ERROR) << "Unexpected NUL byte in key store";
+    return {};
+  }
 
-// ============================================================================
-// Internal helpers
-// ============================================================================
-
-/*
- * @brief Returns a shared pointer to a JSON `null` sentinel.
- *
- * Used on every error path in LoadKeyStore() to atomically reset the store to
- * a well-defined "empty" state.
- *
- * Thread-safe: uses C++11 magic-static initialisation (guaranteed by the
- * standard to occur exactly once, even under concurrent calls).
- */
-[[nodiscard]] static std::shared_ptr<nlohmann::json> GetNullKeyStore() noexcept {
-  static const std::shared_ptr<nlohmann::json> s_NullKeyStore{std::make_shared<nlohmann::json>(nullptr)};
-  return s_NullKeyStore;
+  // Compare decoded names within each object, including escaped spellings.
+  // Without this check a later duplicate silently replaces the earlier key.
+  std::vector<std::unordered_set<std::string>> s_Objects;
+  bool s_Duplicate{false};
+  const auto s_CheckNames{[&](int, nlohmann::json::parse_event_t p_Event, nlohmann::json &p_Value) {
+    if (p_Event == nlohmann::json::parse_event_t::object_start) {
+      s_Objects.emplace_back();
+    } else if (p_Event == nlohmann::json::parse_event_t::object_end) {
+      s_Objects.pop_back();
+    } else if (p_Event == nlohmann::json::parse_event_t::key && !s_Objects.back().insert(p_Value.get_ref<const std::string &>()).second) {
+      s_Duplicate = true;
+    }
+    return true; }};
+  nlohmann::json s_Document{};
+  s_Document = nlohmann::json::parse(p_Data, p_Data + p_Len, s_CheckNames);
+  if (s_Duplicate) {
+    LOG(ERROR) << "Duplicate key store member";
+    return {};
+  }
+  if (!s_Document.is_object()) {
+    LOG(ERROR) << "Key store root must be a JSON object";
+    return {};
+  }
+  return std::make_shared<nlohmann::json>(std::move(s_Document));
 }
 
-// ============================================================================
-// Public API
-// ============================================================================
-
-/*
- * @brief Loads and validates a JSON key-store file, publishing it atomically.
- *
- * Validation steps (in order):
- *   1. Path must be non-empty.
- *   2. Path must refer to an existing regular file.
- *   3. File size must be non-zero and <= c_MaxKeystoreSize_.
- *   4. File must be openable for reading (with diagnostics on failure).
- *   5. Contents must parse as valid JSON.
- *   6. No trailing data after the JSON object.
- *   7. The root JSON value must be an object (`{}`), not an array or scalar.
- *
- * On any failure the store is reset to a JSON `null` sentinel so that
- * subsequent TryGetKeyData() calls fail cleanly.
- *
- * @param p_Path  Filesystem path to the key-store JSON file.
- * @return true if the file was loaded and validated successfully.
- */
-bool LoadKeyStore(const std::filesystem::path &p_Path) noexcept {
-  // Serialise concurrent LoadKeyStore calls.
-  std::lock_guard<std::mutex> s_Lock(m_KeyStoreLoadMutex);
-
-  // --- Empty path -----------------------------------------------------------
-  if (p_Path.empty()) {
-    LOG(ERROR) << "Key store path is empty";
-    std::atomic_store(&m_KeyStore, GetNullKeyStore());
-    return false;
+#if !defined(_WIN32)
+struct File {
+  int fd;
+  ~File() {
+    if (fd >= 0 && close(fd) != 0) {
+      PLOG(ERROR) << "Cannot close key store";
+    }
   }
-
-  // --- Existence and type ---------------------------------------------------
-  try {
-    if (!std::filesystem::is_regular_file(p_Path)) {
-      LOG(ERROR) << "Key store path does not exist or is not a regular file: " << p_Path;
-      std::atomic_store(&m_KeyStore, GetNullKeyStore());
-      return false;
-    }
-  } catch (const std::filesystem::filesystem_error &e) {
-    LOG(ERROR) << "Filesystem error while checking key store path " << p_Path << ": " << e.what();
-    std::atomic_store(&m_KeyStore, GetNullKeyStore());
-    return false;
-  }
-
-  // --- File-size bounds -----------------------------------------------------
-  try {
-    uintmax_t s_Filesize{std::filesystem::file_size(p_Path)};
-    if (s_Filesize == 0) {
-      LOG(ERROR) << "Key store file is empty: " << p_Path;
-      std::atomic_store(&m_KeyStore, GetNullKeyStore());
-      return false;
-    }
-    if (s_Filesize > c_MaxKeystoreSize_) {
-      LOG(ERROR) << "Key store file is too large (" << s_Filesize << " bytes, max " << c_MaxKeystoreSize_ << "): " << p_Path;
-      std::atomic_store(&m_KeyStore, GetNullKeyStore());
-      return false;
-    }
-  } catch (const std::filesystem::filesystem_error &e) {
-    LOG(ERROR) << "Filesystem error while checking key store file size for " << p_Path << ": " << e.what();
-    std::atomic_store(&m_KeyStore, GetNullKeyStore());
-    return false;
-  }
-
-  // --- Open the file --------------------------------------------------------
-  std::ifstream s_InputFile(p_Path, std::ios::in | std::ios::binary);
-  if (!s_InputFile.is_open()) {
-    // Gather as much diagnostic information as possible so that the operator
-    // does not need to re-run under strace to figure out why the open failed.
-    std::filesystem::perms s_Perms{std::filesystem::perms::none};
-    std::error_code s_ErrorCode;
-    try {
-      s_Perms = std::filesystem::status(p_Path, s_ErrorCode).permissions();
-    } catch (const std::filesystem::filesystem_error &e) {
-      LOG(ERROR) << "Error getting file status for permissions: " << e.what();
-      s_Perms = std::filesystem::perms::none;
-    }
-
-    std::string s_AccessMsg;
-#if defined(_WIN32) || defined(__unix) || defined(__unix__) || defined(__APPLE__)
-    int s_AccessResult{CheckFileAccess(p_Path.c_str(), c_AccessReadOk_)};
-    // Capture errno immediately - any subsequent call could clobber it.
-    int s_SavedErrno{errno};
-    if (s_AccessResult == 0) {
-      s_AccessMsg = "File is accessible for reading by this process";
-    } else {
-      std::ostringstream s_OutputStringStream;
-      s_OutputStringStream << "File is NOT accessible for reading by this process (" << std::strerror(s_SavedErrno) << ")";
-      s_AccessMsg = s_OutputStringStream.str();
-    }
-#else
-    s_AccessMsg = "access() check not available on this platform";
+};
 #endif
 
-    if (s_ErrorCode) {
-      LOG(ERROR) << "Key store file could not be opened for reading: " << p_Path << ". Filesystem error: " << s_ErrorCode.message() << ". " << s_AccessMsg;
-    } else {
-      const bool s_HasReadPerm{((s_Perms & std::filesystem::perms::owner_read) != std::filesystem::perms::none || (s_Perms & std::filesystem::perms::group_read) != std::filesystem::perms::none || (s_Perms & std::filesystem::perms::others_read) != std::filesystem::perms::none)};
-      LOG(ERROR) << "Key store file could not be opened for reading: " << p_Path << ". Permissions (POSIX bits): " << (s_HasReadPerm ? "readable" : "not readable") << ". " << s_AccessMsg;
-    }
-
-    std::atomic_store(&m_KeyStore, GetNullKeyStore());
-    return false;
+std::shared_ptr<nlohmann::json> ReadFile(const std::filesystem::path &p_Path) {
+  if (p_Path.empty() || p_Path.native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos) {
+    LOG(ERROR) << "Empty or invalid key store path";
+    return {};
   }
 
-  // --- Parse, trailing-data check, root-type check --------------------------
+#if defined(_WIN32)
+  if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(p_Path))) {
+    LOG(ERROR) << "Expected a regular key store file";
+    return {};
+  }
+  const auto s_Size{std::filesystem::file_size(p_Path)};
+  if (!s_Size || s_Size > c_MaxKeyStoreSize_) {
+    LOG(ERROR) << "Invalid key store file size " << s_Size;
+    return {};
+  }
+  std::ifstream s_File(p_Path, std::ios::binary);
+  std::vector<unsigned char> s_Data(static_cast<size_t>(s_Size) + 1);
+  s_File.read(reinterpret_cast<char *>(s_Data.data()), static_cast<std::streamsize>(s_Data.size())); // Flawfinder: ignore - Read length is the allocated vector size, capped at 1 MiB plus one byte.
+  if (!s_File.eof() || s_File.bad() || s_File.gcount() != static_cast<std::streamsize>(s_Size)) {
+    LOG(ERROR) << "Cannot read complete key store";
+    return {};
+  }
+#else
+  // Inspect the opened descriptor, not a path that may change before open.
+  const File s_File{open(p_Path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)}; // Flawfinder: ignore - Refuse final symlinks and validate the opened descriptor with fstat before reading.
+  if (s_File.fd < 0) {
+    PLOG(ERROR) << "Cannot open key store " << p_Path;
+    return {};
+  }
+  struct stat s_Status{};
+  if (fstat(s_File.fd, &s_Status) != 0 || !S_ISREG(s_Status.st_mode) || s_Status.st_size <= 0 || static_cast<uintmax_t>(s_Status.st_size) > c_MaxKeyStoreSize_) {
+    LOG(ERROR) << "Expected a nonempty regular key store file of at most " << c_MaxKeyStoreSize_ << " bytes";
+    return {};
+  }
+  const size_t s_Size{static_cast<size_t>(s_Status.st_size)};
+  // Probe one extra byte so a growing file cannot exceed the cap or be
+  // accepted as a valid prefix. Also reject a file shortened during reading.
+  std::vector<unsigned char> s_Data(s_Size + 1);
+  size_t s_Total{0};
+  while (s_Total < s_Data.size()) {
+    const auto s_Count{read(s_File.fd, s_Data.data() + s_Total, s_Data.size() - s_Total)}; // Flawfinder: ignore - Each read is limited to the remaining bytes in the vector.
+    if (s_Count < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      PLOG(ERROR) << "Cannot read key store";
+      return {};
+    }
+    if (!s_Count) {
+      break;
+    }
+    s_Total += static_cast<size_t>(s_Count);
+  }
+  if (s_Total != s_Size) {
+    LOG(ERROR) << "Key store size changed during read";
+    return {};
+  }
+#endif
+  return Parse(s_Data.data(), static_cast<size_t>(s_Size));
+}
+
+} // namespace
+
+std::shared_ptr<nlohmann::json> g_KeyStore{c_EmptyStore_};
+std::mutex g_KeyStoreLoadMutex;
+
+// Publish exactly once per attempt, including exceptions. Parser diagnostics
+// can quote input tokens, so only report the byte offset.
+template <typename Loader, typename... Args>
+static bool Reload(Loader p_Load, const Args &...p_Args) noexcept {
+  const std::lock_guard<std::mutex> s_Lock{g_KeyStoreLoadMutex};
+  std::shared_ptr<nlohmann::json> s_Next;
   try {
-    nlohmann::json s_TempKeyStore{nlohmann::json::parse(s_InputFile)};
-
-    // Consume any trailing whitespace after the JSON document.
-    int s_NextChar{s_InputFile.peek()};
-    while (s_NextChar != EOF && std::isspace(s_NextChar)) {
-      s_InputFile.get();
-      s_NextChar = s_InputFile.peek();
-    }
-    // If we are not at EOF, there is unexpected trailing data.
-    if (s_NextChar != EOF) {
-      LOG(ERROR) << "Key store file " << p_Path << " contains trailing data after JSON object.";
-      std::atomic_store(&m_KeyStore, GetNullKeyStore());
-      return false;
-    }
-
-    // The root value must be a JSON object so that nested key lookup works.
-    if (!s_TempKeyStore.is_object()) {
-      LOG(ERROR) << "Key store root is not a JSON object in file: " << p_Path;
-      std::atomic_store(&m_KeyStore, GetNullKeyStore());
-      return false;
-    }
-
-    // Atomically publish the new key store. Uses sequentially-consistent
-    // ordering so that any thread calling GetKeyData() immediately after this
-    // point is guaranteed to see the new data.
-    std::atomic_store(&m_KeyStore, std::make_shared<nlohmann::json>(std::move(s_TempKeyStore)));
+    s_Next = p_Load(p_Args...);
   } catch (const nlohmann::json::parse_error &e) {
-    LOG(ERROR) << "Failed to parse key store file " << p_Path << ". JSON error: " << e.what();
-    std::atomic_store(&m_KeyStore, GetNullKeyStore());
-    return false;
-  } catch (const std::exception &e) {
-    LOG(ERROR) << "Unexpected error while parsing key store file " << p_Path << ": " << e.what();
-    std::atomic_store(&m_KeyStore, GetNullKeyStore());
-    return false;
+    LOG(ERROR) << "Invalid key store JSON at byte " << e.byte;
   } catch (...) {
-    LOG(ERROR) << "Unknown error occurred while parsing key store file: " << p_Path;
-    std::atomic_store(&m_KeyStore, GetNullKeyStore());
-    return false;
+    LOG(ERROR) << "Unable to load key store";
   }
+  const bool s_Loaded{static_cast<bool>(s_Next)};
+  std::atomic_store(&g_KeyStore, s_Loaded ? std::move(s_Next) : c_EmptyStore_);
+  return s_Loaded;
+}
 
-  return true;
+bool LoadKeyStore(const std::filesystem::path &p_Path) noexcept {
+  return Reload(ReadFile, p_Path);
+}
+
+bool LoadKeyStoreFromBuffer(const unsigned char *p_Data, size_t p_Len) noexcept {
+  return Reload(Parse, p_Data, p_Len);
+}
+
+bool IsKeyStoreLoaded() noexcept {
+  const auto s_Current{std::atomic_load(&g_KeyStore)};
+  return s_Current && s_Current->is_object();
 }
 
 } // namespace key_store

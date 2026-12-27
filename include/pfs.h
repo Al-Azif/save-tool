@@ -22,7 +22,7 @@
  *     - Block signing for signed images
  *
  * Notes:
- *     C-style structs with typedef match the exact binary layout. Macros are
+ *     Layout assertions check the exact binary layout. Macros are
  *     used for constants that serve as array sizes in these structs. The
  *     pfs_context is a mutable bag-of-state passed by reference to all PFS
  *     functions.
@@ -31,8 +31,8 @@
 #ifndef PFS_H_
 #define PFS_H_
 
-#include <cstddef>    // size_t
-#include <cstdint>    // int64_t, uint8_t, uint16_t, uint32_t, uint64_t
+#include <cstddef>    // offsetof, size_t
+#include <cstdint>    // int64_t, uint16_t, uint32_t, uint64_t, uint8_t
 #include <functional> // std::function
 #include <map>        // std::map
 #include <string>     // std::string
@@ -99,7 +99,7 @@
  * @brief Inode flags applied to system metadata entries by the PS4 kernel.
  *
  * System inodes (super-root, user-root, blk_bitmap, ino_bitmap,
- * block_addr_table, and the blk_bitmap duplicate at ino 3) all carry this
+ * block_addr_table, and badblk_bitmap at ino 3) all carry this
  * value. The individual bit meanings are not fully documented; the constant is
  * reproduced here solely for layout compatibility.
  */
@@ -217,6 +217,9 @@
 
 namespace pfs {
 
+inline constexpr uint32_t c_SaveBlockSize_{32 * 1024};
+inline constexpr uint32_t c_MinImageBlocks_{96};
+
 // ============================================================================
 // On-disk structures
 // ============================================================================
@@ -231,34 +234,34 @@ namespace pfs {
  *
  * Used by `pfs_dinode32` in PFS_FORMAT_32 images.
  */
-typedef struct {
+struct pfs_block32 {
   uint32_t block_no; /**< Zero-based block number within the PFS image. */
-} pfs_block32;
+};
 
 /*
  * @brief 64-bit block reference (unsigned format).
  *
  * Used by `pfs_dinode64` in PFS_FORMAT_64 images.
  */
-typedef struct {
+struct pfs_block64 {
   uint64_t block_no; /**< Zero-based block number within the PFS image. */
-} pfs_block64;
+};
 
 /*
- * @brief 32-bit block reference with a SHA-256 integrity digest (signed format).
+ * @brief 32-bit block reference with an HMAC-SHA-256 integrity digest (signed format).
  */
-typedef struct {
-  uint8_t digest[PFS_HASH_SIZE]; /**< SHA-256 digest of the referenced block's data. */
+struct pfs_sblock32 {
+  uint8_t digest[PFS_HASH_SIZE]; /**< HMAC-SHA-256 of the plaintext block. */
   uint32_t block_no;             /**< Zero-based block number. */
-} pfs_sblock32;
+};
 
 /*
- * @brief 64-bit block reference with a SHA-256 integrity digest (signed format).
+ * @brief 64-bit block reference with an HMAC-SHA-256 integrity digest (signed format).
  */
-typedef struct {
-  uint8_t digest[PFS_HASH_SIZE]; /**< SHA-256 digest of the referenced block's data. */
+struct pfs_sblock64 {
+  uint8_t digest[PFS_HASH_SIZE]; /**< HMAC-SHA-256 of the plaintext block. */
   uint64_t block_no;             /**< Zero-based block number. */
-} pfs_sblock64;
+};
 
 // --- Dinode block-map variants ----------------------------------------------
 
@@ -268,38 +271,38 @@ typedef struct {
  * Contains the block count and direct / indirect block pointers for a file or
  * directory in a PFS_FORMAT_32 image.
  */
-typedef struct {
+struct pfs_dinode32 {
   uint32_t block_count;                                      /**< Number of data blocks allocated to this inode. */
   pfs_block32 direct_blocks[PFS_DIRECT_BLOCK_MAX_COUNT];     /**< Direct block references (first 12 blocks). */
   pfs_block32 indirect_blocks[PFS_INDIRECT_BLOCK_MAX_COUNT]; /**< Indirect block references (overflow). */
-} pfs_dinode32;
+};
 
 /*
  * @brief 64-bit unsigned inode block map.
  */
-typedef struct {
+struct pfs_dinode64 {
   uint64_t block_count;                                      /**< Number of data blocks allocated. */
   pfs_block64 direct_blocks[PFS_DIRECT_BLOCK_MAX_COUNT];     /**< Direct block references. */
   pfs_block64 indirect_blocks[PFS_INDIRECT_BLOCK_MAX_COUNT]; /**< Indirect block references. */
-} pfs_dinode64;
+};
 
 /*
  * @brief 32-bit signed inode block map (includes per-block integrity digests).
  */
-typedef struct {
+struct pfs_sdinode32 {
   uint32_t block_count;                                       /**< Number of data blocks allocated. */
   pfs_sblock32 direct_blocks[PFS_DIRECT_BLOCK_MAX_COUNT];     /**< Signed direct block references. */
   pfs_sblock32 indirect_blocks[PFS_INDIRECT_BLOCK_MAX_COUNT]; /**< Signed indirect block references. */
-} pfs_sdinode32;
+};
 
 /*
  * @brief 64-bit signed inode block map (includes per-block integrity digests).
  */
-typedef struct {
+struct pfs_sdinode64 {
   uint64_t block_count;                                       /**< Number of data blocks allocated. */
   pfs_sblock64 direct_blocks[PFS_DIRECT_BLOCK_MAX_COUNT];     /**< Signed direct block references. */
   pfs_sblock64 indirect_blocks[PFS_INDIRECT_BLOCK_MAX_COUNT]; /**< Signed indirect block references. */
-} pfs_sdinode64;
+};
 
 // --- Master dinode structure ------------------------------------------------
 
@@ -315,7 +318,7 @@ typedef struct {
  * For PFSC-compressed files, `size` is the compressed size and
  * `size_uncompressed` holds the original size.
  */
-typedef struct {
+struct pfs_dinode {
   uint16_t mode;                  /**< File type (dir/reg) + permission bits. */
   uint16_t link_count;            /**< Hard-link count. */
   uint32_t flags;                 /**< Per-file flags (compressed, encrypted). */
@@ -340,7 +343,7 @@ typedef struct {
     pfs_sdinode32 sdi32; /**< 32-bit signed block map (PFS_FORMAT_32_SIGNED). */
     pfs_sdinode64 sdi64; /**< 64-bit signed block map (PFS_FORMAT_64_SIGNED). */
   };
-} pfs_dinode;
+};
 
 // --- Directory entry --------------------------------------------------------
 
@@ -351,14 +354,14 @@ typedef struct {
  * length filename. The name buffer is over-sized to accommodate the
  * theoretical maximum; in practice filenames are much shorter.
  */
-typedef struct {
+struct pfs_dir_entry {
   uint32_t ino;                           /**< Inode number of the referenced file / directory. */
   uint32_t type;                          /**< Entry type (see @ref pfs_entry_type). */
   uint32_t name_size;                     /**< Length of the filename in bytes (excluding NUL). */
   uint32_t entry_size;                    /**< Total serialised size of this entry (header + name + padding). */
   char name[PFS_DIR_ENTRY_NAME_MAX_SIZE]; // Flawfinder: ignore - Size set by on-disk filesystem specification
                                           /**< Filename (NUL-terminated, may include padding bytes). */
-} pfs_dir_entry;
+};
 
 // --- PFSC header (compressed file stream) -----------------------------------
 
@@ -367,9 +370,9 @@ typedef struct {
  *
  * PFSC is a simple block-compression layer on top of PFS. Each file that has
  * the `PFS_FILE_COMPRESSED` flag set begins with this header, followed by a
- * table of per-block offsets and then raw-DEFLATE-compressed blocks.
+ * table of per-block offsets and then zlib-compressed blocks.
  */
-typedef struct {
+struct pfsc_header {
   uint32_t magic;              /**< 0x00: Must be PFSC_MAGIC. */
   uint32_t unk1;               /**< 0x04: Unknown / reserved. */
   uint32_t unk2;               /**< 0x08: Unknown / reserved. */
@@ -379,7 +382,7 @@ typedef struct {
   uint64_t block_table_offset; /**< 0x18: Byte offset (from stream start) to the block-offset table. */
   uint64_t block_data_offset;  /**< 0x20: Byte offset (from stream start) to the first compressed block. */
   uint64_t rounded_file_size;  /**< 0x28: Original file size rounded up to block_size. */
-} pfsc_header;
+};
 
 // --- SD (Save Data) info block embedded in the PFS super-block --------------
 
@@ -393,9 +396,9 @@ typedef struct {
  * Several fields are still under reverse-engineering and are represented as
  * opaque byte arrays.
  */
-typedef struct {
+struct sd_info_data {
   uint8_t nonce[0x10];                             /**< Crypto nonce used during key derivation. */
-  uint8_t open_psid_digest[KEYMGR_OPEN_PSID_SIZE]; /**< SHA-256 digest of the console's Open PSID. */
+  uint8_t open_psid_digest[KEYMGR_OPEN_PSID_SIZE]; /**< AES-CMAC of the console's Open PSID. */
   uint64_t game_paid;                              /**< Game title's paid (application identifier). */
   unsigned char reserved[0x08];                    // Flawfinder: ignore - Explicit padding for layout, not user data
                                                    /**< Explicit padding to reach documented offsets. */
@@ -405,7 +408,7 @@ typedef struct {
   unsigned char unk[0x1A4];                        // Flawfinder: ignore - Explicit padding for layout, not user data
                                                    /**< Remaining unknown / reserved fields. */
                                                    // TODO: Map individual sub-fields once reverse-engineering progresses.
-} sd_info_data;
+};
 
 // --- PFS super-block header -------------------------------------------------
 
@@ -421,7 +424,7 @@ typedef struct {
  * layout exactly. Any mismatch will cause decryption or signature verification
  * to fail silently.
  */
-typedef struct {
+struct pfs_header {
   uint64_t version;                        /**< 0x000: Filesystem format version. */
   uint64_t magic;                          /**< 0x008: Magic identifier. */
   uint32_t id[0x02];                       /**< 0x010: Unique filesystem ID (two 32-bit words). */
@@ -434,9 +437,9 @@ typedef struct {
                                            // TODO: Confirm whether this is truly padding or a meaningful field.
   uint32_t basic_block_size;               /**< 0x020: Size of a basic block in bytes. */
   uint32_t nbackup;                        /**< 0x024: Number of backup blocks. */
-  uint64_t nblock;                         /**< 0x028: Total number of blocks in the image. */
-  uint64_t dinode_count;                   /**< 0x030: Number of directory-inodes. */
-  uint64_t data_block_count;               /**< 0x038: Number of data blocks. */
+  uint64_t nblock;                         /**< 0x028: Set to one by the image builder. */
+  uint64_t dinode_count;                   /**< 0x030: Number of inode slots. */
+  uint64_t data_block_count;               /**< 0x038: Total image blocks including metadata and padding. */
   uint64_t dinode_block_count;             /**< 0x040: Number of inode blocks. */
   uint64_t super_root_dir_ino;             /**< 0x048: Inode number of the super-root directory. */
   pfs_dinode super_root_dinode;            /**< 0x050: Inline copy of the super-root directory inode. */
@@ -448,7 +451,34 @@ typedef struct {
   uint8_t header_hash[PFS_HASH_SIZE];      /**< 0x380: HMAC-SHA-256(pfs_signing_key, header[0:0x5A0]) with header_hash, bottom_signature, and info_data zeroed. */
   sd_info_data info_data;                  /**< 0x3A0: Embedded save-data metadata (encrypted with HDR_DATA_KEY). */
   uint8_t bottom_signature[PFS_HASH_SIZE]; /**< 0x580: HMAC-SHA-256(HDR_SIG_KEY, header[0:0x580]). */
-} pfs_header;
+};
+
+static_assert(sizeof(pfs_block32) == 4 && sizeof(pfs_block64) == 8);
+static_assert(offsetof(pfs_sblock32, block_no) == PFS_HASH_SIZE);
+static_assert(offsetof(pfs_sblock64, block_no) == PFS_HASH_SIZE);
+static_assert(sizeof(pfs_dinode32) == PFS_DINODE32_STRUCT_SIZE);
+static_assert(sizeof(pfs_dinode64) == PFS_DINODE64_STRUCT_SIZE);
+static_assert(sizeof(pfs_sdinode32) == PFS_SDINODE32_STRUCT_SIZE);
+static_assert(sizeof(pfs_sdinode64) == PFS_SDINODE64_STRUCT_SIZE);
+static_assert(offsetof(pfs_dinode, size) == 0x08);
+static_assert(offsetof(pfs_dinode, di32) == PFS_DINODE_TOP_STRUCT_SIZE);
+static_assert(sizeof(pfsc_header) == 0x30);
+static_assert(offsetof(pfsc_header, block_table_offset) == 0x18);
+static_assert(sizeof(sd_info_data) == 0x1E0);
+static_assert(offsetof(sd_info_data, open_psid_digest) == 0x10);
+static_assert(offsetof(pfs_header, mode) == 0x1C);
+static_assert(offsetof(pfs_header, basic_block_size) == 0x20);
+static_assert(offsetof(pfs_header, data_block_count) == 0x38);
+static_assert(offsetof(pfs_header, sd_key_ver) == 0x36C);
+static_assert(offsetof(pfs_header, header_hash) == 0x380);
+static_assert(offsetof(pfs_header, info_data) == 0x3A0);
+static_assert(sizeof(pfs_header) == 0x5A0);
+static_assert(offsetof(pfs_header, super_root_dinode) == 0x50);
+static_assert(offsetof(pfs_header, crypt_seed) == 0x370);
+static_assert(offsetof(pfs_header, bottom_signature) == 0x580);
+static_assert(offsetof(pfs_dir_entry, name) == 0x10);
+static_assert(sizeof(pfs_sblock32) == 36 && sizeof(pfs_sblock64) == 40);
+static_assert(sizeof(pfs_dinode) == 0x310);
 
 // ============================================================================
 // Enumerations
@@ -465,9 +495,9 @@ typedef struct {
  */
 enum pfs_format {
   PFS_FORMAT_32 = 0,        /**< 32-bit block numbers, unsigned. */
-  PFS_FORMAT_32_SIGNED = 1, /**< 32-bit block numbers, with per-block SHA-256 digests. */
+  PFS_FORMAT_32_SIGNED = 1, /**< 32-bit block numbers, with per-block HMAC-SHA-256 digests. */
   PFS_FORMAT_64 = 2,        /**< 64-bit block numbers, unsigned. */
-  PFS_FORMAT_64_SIGNED = 3, /**< 64-bit block numbers, with per-block SHA-256 digests. */
+  PFS_FORMAT_64_SIGNED = 3, /**< 64-bit block numbers, with per-block HMAC-SHA-256 digests. */
 };
 
 /*
@@ -510,8 +540,8 @@ struct pfs_context {
   /** @name Block-size helpers (precomputed from `header->basic_block_size`). */
   /** @{ */
   size_t basic_block_size;    /**< Basic block size in bytes (copy of header field). */
-  size_t basic_block_mask;    /**< `basic_block_size - 1` (for offset-within-block via AND). */
-  size_t basic_block_qmask;   /**< Complement mask (`~basic_block_mask`). */
+  size_t basic_block_mask;    /**< Mask for the block-aligned byte offset. */
+  size_t basic_block_qmask;   /**< Mask for the byte offset inside a block. */
   int basic_block_size_shift; /**< `log2(basic_block_size)` (for fast multiply / divide via shift). */
   /** @} */
 
@@ -564,7 +594,7 @@ struct pfs_context {
   std::vector<unsigned char> dinode_scratch;     /**< Reusable buffer for PfsGetDinode (basic_block_size bytes). */
   std::vector<unsigned char> indirect_scratch_0; /**< Reusable buffer for indirect block reads (basic_block_size bytes). */
   std::vector<unsigned char> indirect_scratch_1; /**< Reusable buffer for level-1 indirect block reads (basic_block_size bytes). */
-  std::vector<unsigned char> file_read_scratch;  /**< Reusable buffer for PfsFileReadRaw (basic_block_size * 2 bytes). */
+  std::vector<unsigned char> file_read_scratch;  /**< Block buffer shared by partial reads, packing and signing. */
   /** @} */
 
   /** @name Root directory inode numbers. */
@@ -572,6 +602,9 @@ struct pfs_context {
   uint32_t super_root_dir_ino; /**< Inode number of the super-root directory (from the header). */
   uint32_t user_root_dir_ino;  /**< Inode number of the user-visible root directory (discovered at parse time). */
   /** @} */
+  uint64_t block_limit{};                 /**< Exclusive block bound for this operation, zero uses the backing buffer. */
+  uint64_t reserved_block{};              /**< Optional backup header excluded from data I/O. */
+  std::vector<uint32_t> directory_stack{}; /**< Active inode path during recursive traversal. */
 };
 
 // ============================================================================
@@ -611,11 +644,18 @@ unsigned int ilog2_64(uint64_t n);
 // Block I/O
 // ============================================================================
 
+/** Borrow an image. The buffer must outlive the context and keep its address. */
+pfs_context PfsMakeContext(MappedBuffer &image);
+
+/** Configure geometry and scratch storage after assigning the header and keys.
+ * The image must contain whole blocks. Re-run after replacing the keys. */
+bool PfsInitializeContext(pfs_context &p_Ctx);
+
 /*
  * @brief Reads @p p_BlockCount basic blocks starting at @p p_BlockNo.
  *
- * If the image is encrypted, blocks are decrypted in place using AES-XTS with
- * the tweak derived from the block number.
+ * Encrypted reads use AES-XTS with the little-endian sector number as the
+ * tweak input and write plaintext to the caller's buffer.
  *
  * @param p_Ctx        PFS context (provides data buffer, keys, format).
  * @param p_BlockNo    First block to read (zero-based).
@@ -694,8 +734,10 @@ bool PfsGetDinode(pfs_context &p_Ctx, uint32_t p_Ino, pfs_dinode *p_Dinode);
 // ============================================================================
 
 /*
- * @brief Materialises the complete ordered list of physical block numbers
- *        referenced by @p p_Dinode.
+ * @brief Resolves the physical blocks needed to read @p p_Dinode.
+ *
+ * A shortened file may have additional allocated blocks retained for repacking.
+ * An empty file with storage returns its first block.
  *
  * Both direct and indirect block maps are traversed. The resulting @p
  * p_BlockList can be passed to `PfsFileRead` or `PfsFileReadRaw`.
@@ -825,8 +867,8 @@ bool PfsPackAll(pfs_context &p_Ctx, const std::string &p_InputDir);
  PFS image and stores them in the corresponding inode block-map entries and in
  the header's super_root_dinode.
  *
- * Must be called after all data blocks are in their final encrypted state
- * (i.e. after Encrypt + PfsPackAll).
+ * Call after packing, before encrypting a fresh image or directly on an
+ * encrypted image. The context must reflect the current encryption mode.
  */
 bool PfsSignAllBlocks(pfs_context &p_Ctx);
 
@@ -854,6 +896,17 @@ bool PfsSignAllBlocks(pfs_context &p_Ctx);
  */
 uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pfs_format p_Format);
 
+/** Allocation details for finalizing a freshly built sequential image. */
+struct PfsImageLayout {
+  /** Sequential signed-32 saves with 32 KiB blocks round odd counts up. */
+  static constexpr uint64_t BackupBlock(uint64_t p_TotalBlocks) {
+    return p_TotalBlocks / 2 + p_TotalBlocks % 2 + 15;
+  }
+
+  uint64_t used_block_count{0}; /**< End of allocated data, exclusive. Skip backup_block inside this range. */
+  uint64_t backup_block{0};     /**< Reserved header block, or zero if absent. */
+};
+
 /*
  * @brief Creates a new PFS image from a directory tree on disk.
  *
@@ -876,8 +929,8 @@ uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicB
  * @param p_BasicBlockSize   Basic block size (must be a power of two in
  *                           [PFS_MIN_BLOCK_SIZE, PFS_MAX_BLOCK_SIZE]).
  * @param p_Format           PFS inode format to use.
- * @param p_IsEncrypted      Whether the mode field should indicate encryption.
- * @param p_IsSigned         Whether the mode field should indicate signing.
+ * @param p_IsEncrypted      Requested final encryption mode. Creation always emits plaintext.
+ * @param p_IsSigned         Must agree with the signed bit of p_Format.
  * @param p_SdKeyVer         Save-data key version to write into the header.
  * @param p_CryptSeed        16-byte crypto seed for derivative key generation.
  * @param p_NumBlocks        Minimum number of PFS blocks in the output image.
@@ -885,9 +938,10 @@ uint64_t PfsEstimateImageBlocks(const std::string &p_InputDir, uint32_t p_BasicB
  *                           hard floor is always 96 blocks; values below 96
  *                           are silently raised to 96.
  * @param[out] p_ImageData   Populated PFS image buffer on success.
+ * @param[out] p_Layout      Optional allocation details for Encrypt().
  * @return true on success, false on any error.
  */
-bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData);
+bool PfsCreateImage(const std::string &p_InputDir, uint32_t p_BasicBlockSize, pfs_format p_Format, bool p_IsEncrypted, bool p_IsSigned, uint32_t p_SdKeyVer, const std::vector<unsigned char> &p_CryptSeed, uint32_t p_NumBlocks, std::vector<unsigned char> &p_ImageData, PfsImageLayout *p_Layout = nullptr);
 
 /*
  * @brief Overload that accepts custom inode assignments and directory

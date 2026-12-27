@@ -7,35 +7,30 @@
  * Description:
  *     Provides general-purpose helpers: hex formatting, string inspection,
  *     file I/O, ZIP compression and decompression, semantic versioning, and
- *     OS-portable path constants. Template helpers (Hex, SemanticVersion) are
+ *     OS-portable path constants. Template helpers (Hex, RoundUp) are
  *     defined inline so they are visible at every call site for instantiation.
  *
  * Responsibilities:
  *     - Hex formatting (Hex template)
- *     - String inspection (IsEmptyString, EndsWith)
- *     - File I/O (WriteFile, CheckMagic)
+ *     - String inspection (IsEmptyString, EndsWith, StartsWith)
+ *     - File I/O (WriteFile, WritePreparedFile, CheckMagic)
  *     - ZIP archive operations
  *     - Semantic versioning (SemanticVersion)
  *     - OS-portable path constants
- *
- * Notes:
- *     ZIP magic constants are defined as const arrays (not constexpr) because
- *     their values contain non-printable characters. Targets strict ISO C++17
- *     (no compiler extensions).
  */
 
 #ifndef COMMON_H_
 #define COMMON_H_
 
-#include <algorithm>  // std::min
-#include <cstddef>    // size_t
-#include <cstdint>    // int64_t, uint32_t, uint64_t
-#include <filesystem> // std::filesystem::path
-#include <iomanip>    // std::setfill, std::setw
-#include <ios>        // std::hex, std::uppercase
-#include <sstream>    // std::stringstream
-#include <string>     // std::string
-#include <vector>     // std::vector
+#include <cstddef>     // size_t
+#include <cstdint>     // int64_t, uint32_t, uint64_t
+#include <filesystem>  // std::filesystem::path
+#include <functional>  // std::function
+#include <limits>      // std::numeric_limits
+#include <string>      // std::string
+#include <string_view> // std::string_view
+#include <type_traits> // std::conditional_t, std::is_signed_v
+#include <vector>      // std::vector
 
 // ============================================================================
 // Platform constants
@@ -75,21 +70,20 @@ constexpr const char *c_ConstOsSep_{"/"};
 /*
  * @brief Standard ZIP local-file-header magic (PK\x03\x04).
  *
- * Used by CheckMagic() to identify normal ZIP archives before attempting
- * extraction. Three distinct magic values are checked because ZIP archives can
- * begin with different signature types depending on how they were created.
+ * Signatures are byte sequences. Use their full size with CheckMagic().
+ * Archive validation is performed by libzip during extraction.
  */
-const char c_ZipMagic_[0x4]{'\x50', '\x4B', '\x03', '\x04'}; // Flawfinder: ignore - Fixed-size magic constant, buffer overflow not possible
+inline constexpr char c_ZipMagic_[0x4]{'\x50', '\x4B', '\x03', '\x04'}; // Flawfinder: ignore - Fixed-size magic constant, buffer overflow not possible
 
 /*
  * @brief Empty ZIP archive magic (PK\x05\x06 - end-of-central-directory only).
  */
-const char c_ZipEmptyMagic_[0x4]{'\x50', '\x4B', '\x05', '\x06'}; // Flawfinder: ignore - Fixed-size magic constant, buffer overflow not possible
+inline constexpr char c_ZipEmptyMagic_[0x4]{'\x50', '\x4B', '\x05', '\x06'}; // Flawfinder: ignore - Fixed-size magic constant, buffer overflow not possible
 
 /*
- * @brief Spanned / split ZIP archive magic (PK\x07\x08).
+ * @brief Spanned/split ZIP archive magic (PK\x07\x08).
  */
-const char c_ZipSpannedMagic_[0x4]{'\x50', '\x4B', '\x07', '\x08'}; // Flawfinder: ignore - Fixed-size magic constant, buffer overflow not possible
+inline constexpr char c_ZipSpannedMagic_[0x4]{'\x50', '\x4B', '\x07', '\x08'}; // Flawfinder: ignore - Fixed-size magic constant, buffer overflow not possible
 
 /*
  * @brief Maximum total uncompressed bytes that we'll tolerate during ZIP
@@ -125,36 +119,33 @@ constexpr uint64_t c_MaxZipUncompressedSize_{1024ULL * 1024ULL * 1024ULL};
  * @brief Converts an integral value to an uppercase hexadecimal string.
  *
  * @tparam T
- *     Any unsigned integer type (uint8_t through uint64_t).
- * @param x
+ *     An integer up to 64 bits. Signed values use their original width.
+ * @param p_Value
  *     The value to format.
  * @param p_Trim
- *     If true, leading "00" pairs are stripped (down to a minimum of two hex
- *     digits) so that small values print concisely. Defaults to true.
+ *     Remove leading zeros, retaining at least two digits.
  * @param p_Prepend
- *     If true, a "0x" prefix is prepended. Defaults to true.
- * @return A human-readable hex string (e.g. "0x1A", "0x00FF").
- *
- * Why a template rather than an overload set?
- *   A single template avoids writing separate overloads for each integer width
- *   while still preserving the exact number of hex digits via `sizeof(T)`. The
- *   widening cast to `uint64_t` ensures `std::hex` formats the full value
- *   regardless of the actual type width.
+ *     Include the "0x" prefix.
  */
 template <class T>
-inline std::string Hex(T x, bool p_Trim = true, bool p_Prepend = true) {
-  std::stringstream s_HexAssembler;
-  s_HexAssembler << std::uppercase << std::hex << std::setw(sizeof(T) * 2) << std::setfill('0') << static_cast<uint64_t>(x);
-  std::string s_Output{s_HexAssembler.str()};
-  if (p_Trim) {
-    // Remove leading zero-pairs but always keep at least two hex digits so
-    // that the value "0" still prints as "0x00" rather than an empty string.
-    s_Output.erase(0, std::min(s_Output.find_first_not_of("00"), s_Output.size() - 2));
+inline std::string Hex(T p_Value, bool p_Trim = true, bool p_Prepend = true) {
+  static_assert(sizeof(T) <= sizeof(uint64_t), "Hex supports up to 64 bits");
+  constexpr char c_Digits_[]{"0123456789ABCDEF"};
+  uint64_t s_Value{static_cast<uint64_t>(p_Value)};
+  size_t s_Width{sizeof(T) * 2};
+  if constexpr (sizeof(T) > 1) {
+    while (p_Trim && s_Width > 2 && (s_Value >> ((s_Width - 1) * 4)) == 0) {
+      --s_Width;
+    }
   }
+  std::string s_Output(s_Width + (p_Prepend ? 2 : 0), '0');
   if (p_Prepend) {
-    s_Output = "0x" + s_Output;
+    s_Output[1] = 'x';
   }
-
+  for (size_t i{0}; i < s_Width; i++) {
+    s_Output[s_Output.size() - 1 - i] = c_Digits_[s_Value & 0xF];
+    s_Value >>= 4;
+  }
   return s_Output;
 }
 
@@ -181,36 +172,31 @@ struct SemanticVersion {
   /*
    * @brief Constructs a SemanticVersion by parsing a "M.m.p" string.
    *
-   * Fields that cannot be parsed default to 0. This is intentional: a
-   * malformed version string should not crash; it simply compares as the
-   * lowest possible version.
+   * Leading zeros and suffixes are accepted for firmware versions.
+   * A missing, negative or overflowing component resets all fields to zero.
    */
-  explicit SemanticVersion(const std::string &versionStr) : major(0), minor(0), patch(0) {
-    char dot;
-    std::stringstream ss(versionStr);
-    ss >> major >> dot >> minor >> dot >> patch;
-  }
+  explicit SemanticVersion(const std::string &p_VersionStr);
 
   /** @brief Lexicographic less-than comparison (major, then minor, then patch). */
-  bool operator<(const SemanticVersion &other) const {
-    if (major != other.major) {
-      return major < other.major;
+  bool operator<(const SemanticVersion &p_Other) const {
+    if (major != p_Other.major) {
+      return major < p_Other.major;
     }
-    if (minor != other.minor) {
-      return minor < other.minor;
+    if (minor != p_Other.minor) {
+      return minor < p_Other.minor;
     }
 
-    return patch < other.patch;
+    return patch < p_Other.patch;
   }
 
   /** @brief Exact equality comparison of all three components. */
-  bool operator==(const SemanticVersion &other) const {
-    return major == other.major && minor == other.minor && patch == other.patch;
+  bool operator==(const SemanticVersion &p_Other) const {
+    return major == p_Other.major && minor == p_Other.minor && patch == p_Other.patch;
   }
 
   /** @brief Lexicographic greater-than comparison (delegates to operator<). */
-  bool operator>(const SemanticVersion &other) const {
-    return other < *this;
+  bool operator>(const SemanticVersion &p_Other) const {
+    return p_Other < *this;
   }
 };
 
@@ -220,7 +206,7 @@ struct SemanticVersion {
 
 /*
  * @brief Compares the first @p p_MagicLen bytes of @p p_Input against @p
-          p_Magic.
+ *        p_Magic.
  *
  * @param p_Input
  *     Pointer to the buffer to inspect.
@@ -241,7 +227,7 @@ bool CheckMagic(const unsigned char *p_Input, const char *p_Magic, size_t p_Magi
 
 /*
  * @brief Reads the first @p p_MagicLen bytes of a file and compares them
-          against @p p_Magic.
+ *        against @p p_Magic.
  *
  * This is a convenience wrapper around CheckMagic() that handles file I/O. The
  * file is opened in binary mode and only the magic-length prefix is read, so
@@ -260,30 +246,97 @@ bool CheckMagic(const unsigned char *p_Input, const char *p_Magic, size_t p_Magi
 bool CheckMagicFile(const std::filesystem::path &p_FilePath, const char *p_Magic, size_t p_MagicLen, bool p_Silent = false);
 
 /*
+ * @brief Returns true if a read-only input buffer overlaps a vector's storage.
+ *
+ * Overlap detection is done with a simple range check:
+ *   [in, in + inLen) ∩ [out.data(), out.data() + out.size()) ≠ ∅
+ *
+ * Empty ranges never overlap. Check before changing the vector.
+ *
+ * @param p_In
+ *     Pointer to the read-only input buffer.
+ * @param p_InLen
+ *     Length of the input buffer in bytes.
+ * @param p_Out
+ *     The output vector whose backing storage is tested.
+ * @return true if the ranges overlap.
+ */
+bool BuffersOverlap(const unsigned char *p_In, size_t p_InLen, const std::vector<unsigned char> &p_Out);
+
+/*
  * @brief Returns true if @p p_InputString is empty or consists entirely of
  *        whitespace.
  *
  * Used throughout the project to reject blank path arguments and optional
  * string parameters before doing any real work.
  */
-bool IsEmptyString(const std::string &p_InputString);
+bool IsEmptyString(std::string_view p_InputString) noexcept;
 
 /*
  * @brief Returns true if @p p_Input ends with the substring @p p_Match.
  *
  * An empty @p p_Match is treated as a trivially successful match (every string
- * "ends with" the empty string).
+ * "ends with" an empty string).
  */
-bool EndsWith(const std::string &p_Input, const std::string &p_Match);
+bool EndsWith(std::string_view p_Input, std::string_view p_Match) noexcept;
+
+/*
+ * @brief Returns true if @p p_Input starts with the substring @p p_Match.
+ *
+ * An empty @p p_Match is treated as a trivially successful match (every string
+ * "starts with" an empty string).
+ */
+bool StartsWith(std::string_view p_Input, std::string_view p_Match) noexcept;
+
+/**
+ * Check a nonempty directory path before creating or traversing it.
+ * Missing directories are allowed. Existing components must be directories
+ * and cannot be symbolic links or Windows reparse points. On macOS the
+ * system alias from /var to /private/var is accepted.
+ */
+bool CheckDirectoryPath(const std::filesystem::path &p_Path);
+
+/*
+ * @brief Read-only memory mapping of a file (RAII).
+ *
+ * Maps the whole file read-only on Open() and unmaps on Close()/destruction.
+ * The mapped pages are backed by the file itself (evictable, shared with the
+ * page cache), so walking a very large image this way does not keep it
+ * resident in RAM the way a std::vector copy does. Cross-platform: uses
+ * mmap on POSIX and MapViewOfFile on Windows.
+ *
+ * The mapping belongs to this instance. Keep the backing file unchanged
+ * while mapped. Use Close() before opening a different file.
+ */
+class MappedFile {
+public:
+  bool Open(const std::string &p_Path);
+  void Close();
+  const unsigned char *Data() const;
+  size_t Size() const;
+
+  MappedFile() = default;
+  ~MappedFile();
+
+  MappedFile(const MappedFile &) = delete;
+  MappedFile &operator=(const MappedFile &) = delete;
+
+private:
+  const unsigned char *m_Data{nullptr};
+  size_t m_Size{0};
+#ifdef _WIN32
+  void *m_FileHandle{nullptr}; // HANDLE — stored as void* to avoid pulling <windows.h> into the header
+  void *m_MapHandle{nullptr};  // HANDLE
+#endif
+};
 
 /*
  * @brief Writes @p p_InputLen bytes from @p p_Input to the file at @p
-          p_OutputPath.
+ *        p_OutputPath.
  *
- * Parent directories are created automatically (equivalent to `mkdir -p`). If
- * @p p_Offset is non-zero the file is opened in read-write mode and the data
- * is written starting at that byte offset; otherwise the file is truncated and
- * rewritten from scratch.
+ * Offset zero creates missing parents and truncates or creates the file.
+ * Positive offsets update an existing file without truncating it.
+ * Use WritePreparedFile for replacement that preserves the original on failure.
  *
  * @param p_Input
  *     Pointer to the data to write.
@@ -292,55 +345,53 @@ bool EndsWith(const std::string &p_Input, const std::string &p_Match);
  * @param p_OutputPath
  *     Destination file path.
  * @param p_Offset
- *     Byte offset within the file at which to begin writing. Defaults to 0
- *     (meaning truncate + write from start). Non-zero offsets are currently
- *     only used by ExtractZipMemoryToDir() for incremental chunk writes.
- * @return true on success, false on I/O error.
+ *     Nonnegative byte offset. Defaults to zero.
+ * @return true on success, false on invalid input or I/O error. The destination
+ *     must be a regular file or a new path. Symlink destinations are rejected.
  */
-bool WriteFile(const unsigned char *p_Input, size_t p_InputLen, const std::string &p_OutputPath, int64_t p_Offset = 0);
+bool WriteFile(const unsigned char *p_Input, size_t p_InputLen, const std::filesystem::path &p_OutputPath, int64_t p_Offset = 0);
 
 /*
- * @brief Returns true if @p filename is safe to use as a relative filesystem
- *        path component.
+ * @brief Streams a sized image to @p p_Path through prepare/writeAt callbacks.
  *
- * Rejects empty strings, paths that begin with '/' (absolute paths), paths
- * containing embedded NULL bytes, and paths containing a backslash. Note that
- * ".." path components ARE rejected here: the string is surrounded with '/'
- * before checking for "/../", which catches bare "..", leading "../", trailing
- * "/..", and interior "/../" segments without falsely rejecting filenames that
- * merely contain two adjacent dots (e.g. "safe..name").
+ * Prepare exactly once before writing. Each write must fit in the declared
+ * size. Gaps read as zeros. The callbacks are synchronous and must not be
+ * retained. A successful export replaces the destination after close.
+ * On failure an existing destination is preserved.
  *
- * @param filename
- *     The filename or relative path to inspect.
- * @return true if the filename passes all lightweight sanity checks.
+ * @param p_Path
+ *     Destination file path.
+ * @param p_Export
+ *     Callback receiving (prepare, writeAt). Must return false on failure.
+ * @return true on success.
  */
-bool IsPathSafe(const std::string &filename);
+bool WritePreparedFile(const std::filesystem::path &p_Path, const std::function<bool(const std::function<bool(size_t p_OutputSize)> &p_Prepare, const std::function<bool(uint64_t p_Offset, const unsigned char *p_Data, size_t p_Len)> &p_WriteAt)> &p_Export);
 
 /*
- * @brief Sanitizes a raw ZIP entry name into a safe relative path.
+ * @brief Checks a relative ZIP path for portable file and directory names.
  *
- * Converts backslashes to forward slashes and then iterates over path
- * components, discarding the root separator ('/'), current-directory ('.') and
- * parent-directory ('..') elements. This prevents path-traversal attacks from
- * maliciously crafted ZIP archives.
- *
- * This function is intended as a defense-in-depth complement to IsPathSafe()
- * and the canonical-path containment check performed in
- * ExtractZipMemoryToDir().
- *
- * @param name
- *     The raw ZIP entry name as stored in the archive.
- * @return A cleaned relative path suitable for appending to an output
- *         directory. Returns an empty string if no valid components remain
- *         (e.g. the entry was only "..").
+ * Rejects rooted names, backslashes, traversal, control bytes, Windows
+ * device names, stream syntax, and trailing dots or spaces in components.
+ * Filesystem links and duplicate targets are checked during extraction.
  */
-std::string SanitizeZipEntryName(const std::string &name);
+bool IsPathSafe(const std::string &p_Filename);
+
+/*
+ * @brief Normalizes separators and removes empty, "." and ".." components.
+ *
+ * Returns a slash-separated name or an empty string if no usable path
+ * remains. Validate untrusted names before normalizing them.
+ */
+std::string SanitizeZipEntryName(const std::string &p_Name);
 
 /*
  * @brief Extracts a ZIP archive held in memory to a directory on disk.
  *
- * Every entry in the archive is extracted into @p p_OutputPath, preserving the
- * internal directory structure. Parent directories are created as needed.
+ * Validate the directory, names and total size before writing. Only regular
+ * files and directories are supported. Each file replaces its destination
+ * after its data has been read and checked. A later read or I/O failure
+ * may leave previously completed files. Use a stable output directory
+ * without concurrent writers.
  *
  * @param p_Input
  *     Pointer to the ZIP data.
@@ -350,14 +401,13 @@ std::string SanitizeZipEntryName(const std::string &name);
  *     Filesystem directory to extract into.
  * @return true on success, false on I/O or ZIP parsing error.
  */
-bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, const std::string &p_OutputPath);
+bool ExtractZipMemoryToDir(const unsigned char *p_Input, size_t p_InputLen, const std::filesystem::path &p_OutputPath);
 
 /*
  * @brief Extracts a ZIP archive on disk to a directory.
  *
- * Functionally identical to ExtractZipMemoryToDir() but opens the archive
- * directly from a file path via @c zip_open(), avoiding the need to load the
- * entire ZIP into an in-memory buffer first.
+ * Uses the same validation as ExtractZipMemoryToDir() and reads the archive
+ * directly from disk.
  *
  * @param p_InputPath
  *     Filesystem path to the ZIP file.
@@ -370,10 +420,8 @@ bool ExtractZipFileToDir(const std::string &p_InputPath, const std::string &p_Ou
 /*
  * @brief Packs a directory tree into an in-memory ZIP archive.
  *
- * Internally this creates a temporary ZIP file on disk via PackDirToZipFile(),
- * reads it back into @p p_Output, and then removes the temporary file. This
- * two-step approach is used because libzip does not cleanly support writing
- * multi-file archives entirely in-memory.
+ * Uses a writable libzip buffer source. A failed pack leaves the previous
+ * output intact. Empty directories and zero-byte files are preserved.
  *
  * @param p_InputPath
  *     Filesystem directory whose contents should be archived.
@@ -386,9 +434,9 @@ bool PackDirToZipMemory(const std::string &p_InputPath, std::vector<unsigned cha
 /*
  * @brief Packs a directory tree into a ZIP file on disk.
  *
- * Files are stored uncompressed (ZIP_CM_STORE) for speed. The uncompressed
- * format simplifies debugging with external tools and is preferred when the
- * archived files are already small or incompressible.
+ * Files use ZIP_CM_STORE and paths are sorted. Place the destination
+ * outside the input tree. A successful close publishes the staged file.
+ * Both packing functions reject links and special files.
  *
  * @param p_InputPath
  *     Filesystem directory whose contents should be archived.
@@ -404,10 +452,30 @@ bool PackDirToZipFile(const std::string &p_InputPath, const std::string &p_Outpu
  * Returns @p p_NumToRound unchanged when @p p_Multiple is 0 (to avoid division
  * by zero) or when @p p_NumToRound is already a multiple.
  *
- * Used for aligning buffer sizes to block boundaries in block-cipher or
- * serialisation code.
+ * Return zero for negative arguments or if the result cannot be represented. Preserve the width of
+ * large file offsets instead of narrowing them to 32 bits.
  */
-uint32_t RoundUp(uint32_t p_NumToRound, uint32_t p_Multiple);
+template <typename T, typename U>
+constexpr std::conditional_t<(sizeof(T) > sizeof(uint32_t) || sizeof(U) > sizeof(uint32_t)), uint64_t, uint32_t> RoundUp(T p_NumToRound, U p_Multiple) {
+  if constexpr (std::is_signed_v<T>) {
+    if (p_NumToRound < 0) {
+      return 0;
+    }
+  }
+  if constexpr (std::is_signed_v<U>) {
+    if (p_Multiple < 0) {
+      return 0;
+    }
+  }
+  const std::conditional_t<(sizeof(T) > sizeof(uint32_t) || sizeof(U) > sizeof(uint32_t)), uint64_t, uint32_t> s_Multiple{static_cast<std::conditional_t<(sizeof(T) > sizeof(uint32_t) || sizeof(U) > sizeof(uint32_t)), uint64_t, uint32_t>>(p_Multiple)};
+  const std::conditional_t<(sizeof(T) > sizeof(uint32_t) || sizeof(U) > sizeof(uint32_t)), uint64_t, uint32_t> s_Value{static_cast<std::conditional_t<(sizeof(T) > sizeof(uint32_t) || sizeof(U) > sizeof(uint32_t)), uint64_t, uint32_t>>(p_NumToRound)};
+  if (!s_Multiple) {
+    return s_Value;
+  }
+  const std::conditional_t<(sizeof(T) > sizeof(uint32_t) || sizeof(U) > sizeof(uint32_t)), uint64_t, uint32_t> s_Remainder{s_Value % s_Multiple};
+  const std::conditional_t<(sizeof(T) > sizeof(uint32_t) || sizeof(U) > sizeof(uint32_t)), uint64_t, uint32_t> s_Add{s_Remainder ? s_Multiple - s_Remainder : 0};
+  return s_Value > std::numeric_limits<std::conditional_t<(sizeof(T) > sizeof(uint32_t) || sizeof(U) > sizeof(uint32_t)), uint64_t, uint32_t>>::max() - s_Add ? 0 : s_Value + s_Add;
+}
 
 /*
  * @brief Produces a traditional hex-dump string (offset + hex bytes + ASCII).
@@ -426,6 +494,6 @@ uint32_t RoundUp(uint32_t p_NumToRound, uint32_t p_Multiple);
  *     messages).
  * @return The formatted hex-dump string (may be multi-line).
  */
-std::string HexDump(const void *p_Pointer, size_t p_Len, const std::string &p_Prefix = "");
+std::string HexDump(const void *p_Pointer, size_t p_Len, std::string_view p_Prefix = {});
 
 #endif // COMMON_H_
